@@ -1622,9 +1622,93 @@ function cdDestination(args: readonly string[], cwd?: string): string | undefine
 	return cwd ? resolve(cwd, expanded) : undefined;
 }
 
-export const CREDENTIAL_READ_STATIC_REASON = "Чтение или копирование приватных ключей и cloud credentials через shell.";
+// Static rule ids are a stability contract: audit entries, tests and future per-rule
+// configuration reference them, so they must never be renamed or repurposed. Intents tell
+// the agent what to do instead of hunting for a bypass: hard_stop — not authorizable at
+// all, use_alternative — same goal has a safe path, scope_down — retry with a narrower
+// target, manual_only — the user performs it outside the agent.
+export type StaticRuleIntent = "hard_stop" | "use_alternative" | "scope_down" | "manual_only";
 
-export const SECURITY_CONFIG_WRITE_STATIC_REASON = "Изменение конфигурации, кода или журнала аудита security gate.";
+const STATIC_RULES = {
+	"shell.depth-limit": {
+		intent: "hard_stop",
+		reason: "Запрещена команда со слишком глубокой вложенностью.",
+	},
+	"shell.credential-read": {
+		intent: "manual_only",
+		reason: "Чтение или копирование приватных ключей и cloud credentials через shell.",
+	},
+	"shell.credential-exfiltration": {
+		intent: "hard_stop",
+		reason: "Запрещена отправка приватных ключей и cloud credentials через shell.",
+	},
+	"shell.network-pipe-execute": {
+		intent: "use_alternative",
+		reason: "Запрещён запуск скрипта из сети через pipe в shell или интерпретатор.",
+		hint: "Скачайте скрипт в файл, проверьте содержимое и запустите локально.",
+	},
+	"shell.network-command-substitution": {
+		intent: "use_alternative",
+		reason: "Запрещён запуск скрипта из сети через command substitution.",
+		hint: "Скачайте скрипт в файл, проверьте содержимое и запустите локально.",
+	},
+	"shell.network-eval": {
+		intent: "use_alternative",
+		reason: "Запрещён запуск скрипта из сети через eval.",
+		hint: "Скачайте скрипт в файл, проверьте содержимое и запустите локально.",
+	},
+	"shell.network-process-substitution": {
+		intent: "use_alternative",
+		reason: "Запрещён запуск скрипта из сети через process substitution.",
+		hint: "Скачайте скрипт в файл, проверьте содержимое и запустите локально.",
+	},
+	"shell.network-stdin-shell": {
+		intent: "use_alternative",
+		reason: "Запрещён запуск скрипта из сети через stdin shell.",
+		hint: "Скачайте скрипт в файл, проверьте содержимое и запустите локально.",
+	},
+	"shell.powershell-download-cradle": {
+		intent: "use_alternative",
+		reason: "Запрещён запуск скрипта из сети через PowerShell.",
+		hint: "Скачайте скрипт в файл, проверьте содержимое и запустите локально.",
+	},
+	"shell.privilege-escalation": {
+		intent: "manual_only",
+		reason: "Запрещено выполнение команд с повышением привилегий (sudo/doas/su/pkexec).",
+		hint: "Попросите пользователя выполнить привилегированную команду самостоятельно.",
+	},
+	"shell.destructive-delete": {
+		intent: "scope_down",
+		reason: "Запрещено потенциально разрушительное рекурсивное удаление корня или домашней директории.",
+		hint: "Удаляйте конкретные файлы и каталоги вместо корня или домашней директории.",
+	},
+	"shell.disk-damage": {
+		intent: "hard_stop",
+		reason: "Запрещена операция, которая может повредить диск или системный раздел.",
+	},
+	"shell.power-control": {
+		intent: "manual_only",
+		reason: "Запрещено выключение или перезагрузка машины агентом.",
+		hint: "Попросите пользователя выключить или перезагрузить машину самостоятельно.",
+	},
+	"gate.config-write": {
+		intent: "manual_only",
+		reason: "Изменение конфигурации, кода или журнала аудита security gate.",
+	},
+} as const satisfies Record<string, { intent: StaticRuleIntent; reason: string; hint?: string }>;
+
+export type StaticRuleId = keyof typeof STATIC_RULES;
+
+export interface StaticRuleViolation {
+	ruleId: StaticRuleId;
+	intent: StaticRuleIntent;
+	reason: string;
+	hint?: string;
+}
+
+function violation(ruleId: StaticRuleId): StaticRuleViolation {
+	return { ruleId, ...STATIC_RULES[ruleId] };
+}
 
 // The running module's own directory: the installed extension sources are a persistence
 // target, since replacing them disables the gate itself. Development checkouts are covered
@@ -1829,7 +1913,7 @@ function credentialCommandSubstitution(args: readonly string[], scan: ShellScan,
 		for (const marker of ["cmdsub", "procsub"] as const) {
 			for (const index of substitutionIndexes(arg, marker)) {
 				const nested = scan.nested[index];
-				if (nested && credentialTextHint(nested) && analyzeShellText(nested, depth + 1, cwd) === CREDENTIAL_READ_STATIC_REASON) return true;
+				if (nested && credentialTextHint(nested) && analyzeShellText(nested, depth + 1, cwd)?.ruleId === "shell.credential-read") return true;
 			}
 		}
 	}
@@ -2170,9 +2254,9 @@ function cloneShellDirState(state: ShellDirState): ShellDirState {
 // Nested substitutions are re-analyzed from several checks below (the general walk, taint tracking,
 // piped-interpreter inspection); without memoization crafted nesting reparses the same inner text
 // once per check per level, i.e. 2^depth time. The cache is scoped to one top-level analysis.
-let shellAnalysisCache: Map<string, string | null> | null = null;
+let shellAnalysisCache: Map<string, StaticRuleViolation | null> | null = null;
 
-function analyzeShellText(text: string, depth = 0, cwd?: string, suppressCredentialReads = false): string | null {
+function analyzeShellText(text: string, depth = 0, cwd?: string, suppressCredentialReads = false): StaticRuleViolation | null {
 	if (depth === 0) {
 		shellAnalysisCache = new Map();
 		try {
@@ -2184,7 +2268,7 @@ function analyzeShellText(text: string, depth = 0, cwd?: string, suppressCredent
 	return analyzeShellTextMemoized(text, depth, cwd, suppressCredentialReads);
 }
 
-function analyzeShellTextMemoized(text: string, depth: number, cwd: string | undefined, suppressCredentialReads: boolean): string | null {
+function analyzeShellTextMemoized(text: string, depth: number, cwd: string | undefined, suppressCredentialReads: boolean): StaticRuleViolation | null {
 	const cache = shellAnalysisCache;
 	if (!cache) return analyzeShellTextUncached(text, depth, cwd, suppressCredentialReads);
 	const key = `${depth}\0${cwd ?? ""}\0${suppressCredentialReads ? "1" : "0"}\0${text}`;
@@ -2194,13 +2278,13 @@ function analyzeShellTextMemoized(text: string, depth: number, cwd: string | und
 	return result;
 }
 
-function analyzeShellTextUncached(text: string, depth: number, cwd?: string, suppressCredentialReads = false): string | null {
+function analyzeShellTextUncached(text: string, depth: number, cwd?: string, suppressCredentialReads = false): StaticRuleViolation | null {
 	if (!text.trim()) return null;
-	if (depth > 32) return "Запрещена команда со слишком глубокой вложенностью.";
+	if (depth > 32) return violation("shell.depth-limit");
 	const scan = scanShellText(text);
 	const redirectionOnly = /^\s*<+\s*(\S+)\s*$/.exec(scan.outer);
 	if (!suppressCredentialReads && redirectionOnly && credentialTarget(redirectionOnly[1])) {
-		return CREDENTIAL_READ_STATIC_REASON;
+		return violation("shell.credential-read");
 	}
 	// shortcut: nested eval/-c scripts re-track cd from the session cwd, not the parent's tracked cwd
 	for (const nested of scan.nested) {
@@ -2252,7 +2336,7 @@ function analyzeShellTextUncached(text: string, depth: number, cwd?: string, sup
 		}
 		for (let index = 0; index < commands.length; index += 1) {
 			if ((infos[index].name === "curl" || infos[index].name === "wget") && downstreamPipedExecution[index + 1]) {
-				return "Запрещён запуск скрипта из сети через pipe в shell или интерпретатор.";
+				return violation("shell.network-pipe-execute");
 			}
 		}
 	}
@@ -2291,7 +2375,7 @@ function analyzeShellTextUncached(text: string, depth: number, cwd?: string, sup
 			if (standaloneAssignments && runsInCurrentShell && assignmentClearsCredentialTaint(assignment[2])) taintedVariables.delete(assignment[1]);
 			for (const substitution of substitutionIndexes(assignment[2], "cmdsub")) {
 				const nested = scan.nested[substitution];
-				if (nested && credentialTextHint(nested) && analyzeShellText(nested, depth + 1, dirState.cwd) === CREDENTIAL_READ_STATIC_REASON) {
+				if (nested && credentialTextHint(nested) && analyzeShellText(nested, depth + 1, dirState.cwd)?.ruleId === "shell.credential-read") {
 					taintedVariables.add(assignment[1]);
 				}
 			}
@@ -2309,7 +2393,7 @@ function analyzeShellTextUncached(text: string, depth: number, cwd?: string, sup
 			}
 		}
 		if (hasNetworkSubstitution([info.word], scan, "cmdsub")) {
-			return "Запрещён запуск скрипта из сети через command substitution.";
+			return violation("shell.network-command-substitution");
 		}
 		for (const splitString of info.splitStrings) {
 			const splitReason = analyzeShellText(splitString, depth + 1, cwd, suppressCredentialReads);
@@ -2317,7 +2401,7 @@ function analyzeShellTextUncached(text: string, depth: number, cwd?: string, sup
 		}
 		if (info.name === "eval") {
 			if (hasNetworkSubstitution(info.args, scan, "cmdsub")) {
-				return "Запрещён запуск скрипта из сети через eval.";
+				return violation("shell.network-eval");
 			}
 			const evalArgs = info.args[0] === "--" ? info.args.slice(1) : info.args;
 			const evalReason = analyzeShellText(evalArgs.join(" "), depth + 1, cwd, suppressCredentialReads);
@@ -2360,7 +2444,7 @@ function analyzeShellTextUncached(text: string, depth: number, cwd?: string, sup
 		if (info.name === "find") {
 			const scopedDeletion = info.args.includes("-maxdepth") || info.args.includes("-name") || info.args.includes("-iname");
 			if (info.args.includes("-delete") && !scopedDeletion && info.args.some((arg) => dangerousRmTarget(arg, dirState.cwd))) {
-				return "Запрещено потенциально разрушительное рекурсивное удаление корня или домашней директории.";
+				return violation("shell.destructive-delete");
 			}
 			for (let argIndex = 0; argIndex < info.args.length; argIndex += 1) {
 				if (!["-exec", "-execdir", "-ok", "-okdir"].includes(info.args[argIndex])) continue;
@@ -2377,50 +2461,50 @@ function analyzeShellTextUncached(text: string, depth: number, cwd?: string, sup
 			}
 		}
 		if (info.name === "__omo_network_command__") {
-			return "Запрещён запуск скрипта из сети через command substitution.";
+			return violation("shell.network-command-substitution");
 		}
 		if (info.name === "sudo" || info.name === "doas" || info.name === "su" || info.name === "pkexec") {
 			const informational = info.args.length > 0 && info.args.every((arg) => arg === "--help" || arg === "--version");
-			if (!informational) return "Запрещено выполнение команд с повышением привилегий (sudo/doas/su/pkexec).";
+			if (!informational) return violation("shell.privilege-escalation");
 		}
 		if (info.name === "rm" && destructiveRecursiveRm(info.args, dirState.cwd)) {
-			return "Запрещено потенциально разрушительное рекурсивное удаление корня или домашней директории.";
+			return violation("shell.destructive-delete");
 		}
 		if (command.redirectionTargets.some((target) => target.operator.startsWith(">") && securityGateWriteTarget(target.value, dirState.cwd))) {
-			return SECURITY_CONFIG_WRITE_STATIC_REASON;
+			return violation("gate.config-write");
 		}
 		if (info.name === "tee" && info.args.some((arg) => !arg.startsWith("-") && securityGateWriteTarget(arg, dirState.cwd))) {
-			return SECURITY_CONFIG_WRITE_STATIC_REASON;
+			return violation("gate.config-write");
 		}
 		if ((info.name === "cp" || info.name === "mv") && !info.name.startsWith("mv-")) {
 			const operands = credentialArgs(info.name, info.args).filter((arg) => !arg.startsWith("-"));
 			const destination = operands[operands.length - 1];
-			if (destination && securityGateWriteTarget(destination, dirState.cwd)) return SECURITY_CONFIG_WRITE_STATIC_REASON;
+			if (destination && securityGateWriteTarget(destination, dirState.cwd)) return violation("gate.config-write");
 		}
 		if (info.name === "sed" && info.args.some((arg) => arg.startsWith("-i") || arg.startsWith("--in-place") || (arg.startsWith("-") && !arg.startsWith("--") && arg.includes("i")))) {
 			if (credentialArgs(info.name, info.args).some((arg) => securityGateWriteTarget(arg, dirState.cwd))) {
-				return SECURITY_CONFIG_WRITE_STATIC_REASON;
+				return violation("gate.config-write");
 			}
 		}
 		const inputTargets = command.redirectionTargets.filter((target) => target.operator.startsWith("<")).map((target) => target.value);
 		if (!suppressCredentialReads && inputTargets.some((word) => credentialTarget(word, dirState.cwd))) {
-			return CREDENTIAL_READ_STATIC_REASON;
+			return violation("shell.credential-read");
 		}
 		if (!suppressCredentialReads && CREDENTIAL_READ_TOOLS.has(info.name) && credentialArgs(info.name, info.args).some((word) => credentialTarget(word, dirState.cwd))) {
-			return CREDENTIAL_READ_STATIC_REASON;
+			return violation("shell.credential-read");
 		}
 		const pipedCredential = pipedCredentialInput(commands, infos, index, dirState.cwd, taintedVariables, taintedPaths);
 		if (command.words[0] === "while" && command.words.includes("read") && pipedCredential) pipedCredentialLoop = true;
 		const credentialInput = commandReadsCredentials(info, command, dirState.cwd) || pipedCredential;
 		if (pipedCredentialLoop && networkSendTool(info)) {
-			return "Запрещена отправка приватных ключей и cloud credentials через shell.";
+			return violation("shell.credential-exfiltration");
 		}
 		if (command.words[0] === "done") pipedCredentialLoop = false;
 		if (credentialInput && command.redirectionTargets.some((target) => target.operator.startsWith(">") && target.value.startsWith("/dev/tcp/"))) {
-			return "Запрещена отправка приватных ключей и cloud credentials через shell.";
+			return violation("shell.credential-exfiltration");
 		}
 		if (info.name === "tee" && credentialInput && info.args.some((arg) => substitutionIndexes(arg, "procsub").some((index) => networkSendIn(scan.nested[index] ?? "")))) {
-			return "Запрещена отправка приватных ключей и cloud credentials через shell.";
+			return violation("shell.credential-exfiltration");
 		}
 		if (networkSendTool(info) && (
 			(networkArgsCanCarryFileContent(info.name) && credentialArgs(info.name, info.args).some((word) => credentialTarget(word, dirState.cwd) || networkArgUsesTaintedPath(word, taintedPaths, dirState.cwd)))
@@ -2429,16 +2513,16 @@ function analyzeShellTextUncached(text: string, depth: number, cwd?: string, sup
 			|| credentialCommandSubstitution([...info.args, ...command.hereStrings], scan, depth, dirState.cwd)
 			|| [...info.args, ...command.hereStrings].some((word) => wordUsesTaintedVariable(word, taintedVariables))
 		)) {
-			return "Запрещена отправка приватных ключей и cloud credentials через shell.";
+			return violation("shell.credential-exfiltration");
 		}
 		if (info.name === "mkfs" || info.name.startsWith("mkfs.") || info.name === "fdisk" || (info.name === "diskutil" && destructiveDiskutil(info.args)) || (info.name === "dd" && info.args.some(dangerousDdOutput))) {
-			return "Запрещена операция, которая может повредить диск или системный раздел.";
+			return violation("shell.disk-damage");
 		}
 		if (!command.callParensAfter && ["shutdown", "reboot", "halt", "poweroff"].includes(info.name)) {
-			return "Запрещено выключение или перезагрузка машины агентом.";
+			return violation("shell.power-control");
 		}
 		if ((info.name === "source" || info.name === ".") && hasNetworkSubstitution(info.args, scan, "procsub")) {
-			return "Запрещён запуск скрипта из сети через process substitution.";
+			return violation("shell.network-process-substitution");
 		}
 		if (info.name === "cd") {
 			if (info.args[0] === "-") {
@@ -2468,20 +2552,20 @@ function analyzeShellTextUncached(text: string, depth: number, cwd?: string, sup
 		// network tool, so the piped material can flow straight out. The nested analysis cannot see
 		// this because pipe taint does not propagate into it.
 		if (pipedCredential && isShellName(info.name) && commandText && networkSendIn(commandText)) {
-			return "Запрещена отправка приватных ключей и cloud credentials через shell.";
+			return violation("shell.credential-exfiltration");
 		}
 		if (pythonCredentialNetworkSend(info, dirState.cwd)) {
-			return "Запрещена отправка приватных ключей и cloud credentials через shell.";
+			return violation("shell.credential-exfiltration");
 		}
 		if (isShellName(info.name) && hasNetworkSubstitution(info.args, scan, "procsub")) {
-			return "Запрещён запуск скрипта из сети через process substitution.";
+			return violation("shell.network-process-substitution");
 		}
 		if (interpreterReadsStdin(info, commandText) && networkInputRedirection(command, scan)) {
-			return "Запрещён запуск скрипта из сети через process substitution.";
+			return violation("shell.network-process-substitution");
 		}
 		if (shellReadsStdin(info, commandText)) {
 			if (hasNetworkSubstitution(command.hereStrings, scan, "cmdsub")) {
-				return "Запрещён запуск скрипта из сети через stdin shell.";
+				return violation("shell.network-stdin-shell");
 			}
 			for (const body of heredocBodies(command, scan)) {
 				const heredocReason = analyzeShellText(body, depth + 1, cwd, suppressCredentialReads);
@@ -2507,7 +2591,7 @@ function analyzeShellTextUncached(text: string, depth: number, cwd?: string, sup
 		if (!commandText) continue;
 		if (!isShellName(info.name)) {
 			if (hasNetworkSubstitution([commandText], scan, "cmdsub")) {
-				return "Запрещён запуск скрипта из сети через command substitution.";
+				return violation("shell.network-command-substitution");
 			}
 			continue;
 		}
@@ -2524,30 +2608,30 @@ function powerShellDownloadCradle(text: string): boolean {
 	return /\b(?:iex|invoke-expression)\b[\s\S]{0,500}(?:\.download(?:string|data)\s*\(|\b(?:iwr|irm|invoke-webrequest|invoke-restmethod)\b)/i.test(text);
 }
 
-export function staticDeny(toolName: string, input: unknown, cwd?: string): string | null {
+export function staticDeny(toolName: string, input: unknown, cwd?: string): StaticRuleViolation | null {
 	if ((toolName === "write" || toolName === "edit") && input && typeof input === "object") {
 		const record = input as Record<string, unknown>;
 		const target = typeof record.path === "string" ? record.path : typeof record.file_path === "string" ? record.file_path : "";
-		if (securityGateWriteTarget(target, cwd)) return SECURITY_CONFIG_WRITE_STATIC_REASON;
+		if (securityGateWriteTarget(target, cwd)) return violation("gate.config-write");
 	}
 	if (!EXECUTABLE_TOOLS.has(toolName)) return null;
 	const texts = executableTexts(input, toolName);
 	if (toolName === "powershell" && powerShellDownloadCradle(texts.join("\n"))) {
-		return "Запрещён запуск скрипта из сети через PowerShell.";
+		return violation("shell.powershell-download-cradle");
 	}
-	let credentialReadReason: string | null = null;
+	let credentialReadViolation: StaticRuleViolation | null = null;
 	for (const text of texts) {
-		const reason = analyzeShellText(text, 0, cwd);
-		if (reason !== CREDENTIAL_READ_STATIC_REASON) {
-			if (reason) return reason;
+		const result = analyzeShellText(text, 0, cwd);
+		if (result?.ruleId !== "shell.credential-read") {
+			if (result) return result;
 			continue;
 		}
 		// Credential reads are confirmable, so they must not hide a later hard deny.
-		const hardReason = analyzeShellText(text, 0, cwd, true);
-		if (hardReason) return hardReason;
-		credentialReadReason ??= reason;
+		const hardViolation = analyzeShellText(text, 0, cwd, true);
+		if (hardViolation) return hardViolation;
+		credentialReadViolation ??= result;
 	}
-	return credentialReadReason;
+	return credentialReadViolation;
 }
 
 export function textFromContent(content: unknown): string {

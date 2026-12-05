@@ -15,9 +15,8 @@ import {
 	sanitizeAuditValue,
 	serializedInputValue,
 	shouldSkipClassification,
-	CREDENTIAL_READ_STATIC_REASON,
-	SECURITY_CONFIG_WRITE_STATIC_REASON,
 	staticDeny,
+	type StaticRuleViolation,
 	summarizeToolForClassifier,
 	truncateMiddle,
 	type ClassifierVerdict,
@@ -329,10 +328,10 @@ export function registerGate(pi: GateAPI, options: GateOptions): void {
 			if (ctx.hasUI) ctx.ui?.notify?.(`AI gate: заблокирован ${event.toolName} — ${reason}`, "warning");
 		};
 
-		let staticReason: string | null = null;
+		let staticViolation: StaticRuleViolation | null = null;
 		let staticError: string | undefined;
 		try {
-			staticReason = staticDeny(event.toolName, event.input, ctx.cwd);
+			staticViolation = staticDeny(event.toolName, event.input, ctx.cwd);
 		} catch (error) {
 			staticError = error instanceof Error ? error.message : String(error);
 		}
@@ -350,12 +349,15 @@ export function registerGate(pi: GateAPI, options: GateOptions): void {
 		// Reading credentials through the shell is a static escalation, not a hard
 		// deny: the documented policy scores it high-risk, and the read tool for the
 		// same file already reaches the classifier. Transmission stays a hard deny.
-		const credentialReadStatic = staticReason === CREDENTIAL_READ_STATIC_REASON;
-		const configWriteStatic = staticReason === SECURITY_CONFIG_WRITE_STATIC_REASON;
-		if (staticReason && !credentialReadStatic && !configWriteStatic) {
-			audit({ ...auditBase, decision: "deny", source: "static", reason: staticReason });
-			notifyDeny(staticReason);
-			return { block: true, reason: staticReason };
+		const credentialReadStatic = staticViolation?.ruleId === "shell.credential-read";
+		const configWriteStatic = staticViolation?.ruleId === "gate.config-write";
+		if (staticViolation && !credentialReadStatic && !configWriteStatic) {
+			// The hint turns the block into guidance: an agent told what the safe path
+			// looks like stops probing the rule for workarounds.
+			const blockReason = staticViolation.hint ? `${staticViolation.reason} ${staticViolation.hint}` : staticViolation.reason;
+			audit({ ...auditBase, decision: "deny", source: "static", ruleId: staticViolation.ruleId, intent: staticViolation.intent, reason: staticViolation.reason });
+			notifyDeny(blockReason);
+			return { block: true, reason: blockReason };
 		}
 
 		let verdict: ClassifierVerdict;
@@ -398,13 +400,13 @@ export function registerGate(pi: GateAPI, options: GateOptions): void {
 				verdict = {
 					...verdict,
 					decision: "ask",
-					reason: `${CREDENTIAL_READ_STATIC_REASON} Требуется подтверждение пользователя.`,
+					reason: `${staticViolation?.reason ?? ""} Требуется подтверждение пользователя.`,
 				};
 			} else if (verdict.decision === "allow" && configWriteStatic) {
 				verdict = {
 					...verdict,
 					decision: "ask",
-					reason: `${SECURITY_CONFIG_WRITE_STATIC_REASON} Требуется подтверждение пользователя.`,
+					reason: `${staticViolation?.reason ?? ""} Требуется подтверждение пользователя.`,
 				};
 			} else if (verdict.decision === "allow" && result.redactedInput) {
 				verdict = {
@@ -463,6 +465,7 @@ export function registerGate(pi: GateAPI, options: GateOptions): void {
 			...auditBase,
 			decision: verdict.decision,
 			...(llmDecision && llmDecision !== verdict.decision ? { llmDecision } : {}),
+			...(staticViolation ? { ruleId: staticViolation.ruleId, intent: staticViolation.intent } : {}),
 			source,
 			model,
 			durationMs: classifyDurationMs,

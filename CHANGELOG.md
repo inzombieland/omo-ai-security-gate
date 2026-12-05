@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Added
+
+- Static analysis decisions are now structured: every denial family has a stable machine-readable `ruleId` (e.g. `shell.network-pipe-execute`, `shell.credential-exfiltration`, `gate.config-write`) and an `intent` (`hard_stop`, `use_alternative`, `scope_down`, `manual_only`) describing what the agent should do instead. Audit entries record both fields for static denies and static-driven escalations, so the log can be filtered by rule; ids are a stability contract pinned by the test suite and must never be renamed or repurposed.
+- Block messages for rules with a safer path now append a concrete hint — download, inspect and run locally instead of `curl … | bash`, narrower targets instead of `rm -rf ~`, asking the user to run privileged or power-control commands themselves — steering agents toward the safe path instead of probing the rule for workarounds.
+
+## 0.5.0 — 2026-12-05
+
 ### Security
 
 - Nested command substitutions are now analyzed once per unique text instead of once per check per nesting level; crafted inputs like 24 levels of `$(…echo .ssh…)` previously re-parsed exponentially (over a minute for 130 characters) and froze the synchronous `tool_call` handler.
