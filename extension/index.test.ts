@@ -26,6 +26,7 @@ function loadExtension(piExtras: Record<string, unknown> = {}) {
 		input: handlers.input as ((event: unknown, ctx: unknown) => unknown) | undefined,
 		inputDisposition: handlers.input_disposition as ((event: unknown, ctx: unknown) => unknown) | undefined,
 		messageStart: handlers.message_start as ((event: unknown, ctx: unknown) => unknown) | undefined,
+		sessionShutdown: handlers.session_shutdown as ((event: unknown, ctx: unknown) => unknown) | undefined,
 	};
 }
 
@@ -397,6 +398,86 @@ describe("ai security gate extension", () => {
 		await toolCall({ toolName: "bash", input: { command: "git push --force origin main" } }, ctx);
 		expect(seenPrompt).not.toContain(userText);
 		expect(seenPrompt).not.toContain(otherText);
+	});
+
+	test("a queued rpc input attributes the message that starts right after started", async () => {
+		const { toolCall, input, inputDisposition, messageStart } = loadExtension();
+		const userText = "не пушь в main без меня";
+		const userMessage = { role: "user", content: userText, timestamp: 1 };
+		let seenPrompt = "";
+		const ctx = ctxWithClassifier('{"risk":"medium","authorization":"high","reason":""}') as any;
+		const baseComplete = ctx.modelRegistry.complete;
+		ctx.modelRegistry.complete = async (model: unknown, args: unknown) => {
+			seenPrompt = JSON.stringify(args);
+			return baseComplete(model, args);
+		};
+		ctx.sessionManager = {
+			getSessionId: () => "session-rpc-queued-adjacent",
+			getBranch: () => [
+				{ type: "message", inputSource: "rpc", message: userMessage },
+			],
+		} as never;
+		// senpi emits started immediately before the queued message's message_start, and no
+		// other input lifecycle event needs to interleave since queued (senpi#4482).
+		input!({ inputId: "input-queued-user", attribution: "user", source: "rpc", text: userText }, ctx);
+		inputDisposition!({ inputId: "input-queued-user", disposition: "queued" }, ctx);
+		inputDisposition!({ inputId: "input-queued-user", disposition: "started" }, ctx);
+		messageStart!({ message: userMessage }, ctx);
+		await toolCall({ toolName: "bash", input: { command: "git push origin feature" } }, ctx);
+		expect(seenPrompt).toContain(userText);
+	});
+
+	test("session_shutdown drops trusted rpc attribution for the session", async () => {
+		const { toolCall, input, inputDisposition, messageStart, sessionShutdown } = loadExtension();
+		expect(sessionShutdown).toBeDefined();
+		const userText = "shutdown запрет на push";
+		const userMessage = { role: "user", content: userText, timestamp: 1 };
+		const prompts: string[] = [];
+		const ctx = ctxWithClassifier('{"risk":"low","authorization":"high","reason":""}') as any;
+		const baseComplete = ctx.modelRegistry.complete;
+		ctx.modelRegistry.complete = async (model: unknown, args: unknown) => {
+			prompts.push(JSON.stringify(args));
+			return baseComplete(model, args);
+		};
+		ctx.sessionManager = {
+			getSessionId: () => "session-rpc-shutdown-cleanup",
+			getBranch: () => [
+				{ type: "message", inputSource: "rpc", message: userMessage },
+			],
+		} as never;
+		input!({ inputId: "input-shutdown", attribution: "user", source: "rpc", text: userText }, ctx);
+		inputDisposition!({ inputId: "input-shutdown", disposition: "started" }, ctx);
+		messageStart!({ message: userMessage }, ctx);
+		await toolCall({ toolName: "bash", input: { command: "npm test" } }, ctx);
+		expect(prompts.at(-1)).toContain(userText);
+		sessionShutdown!({ type: "session_shutdown", reason: "quit" }, ctx);
+		await toolCall({ toolName: "bash", input: { command: "npm test" } }, ctx);
+		expect(prompts.at(-1)).not.toContain(userText);
+	});
+
+	test("session_shutdown with reason reload keeps trusted rpc attribution", async () => {
+		const { toolCall, input, inputDisposition, messageStart, sessionShutdown } = loadExtension();
+		const userText = "reload не должен терять запрет";
+		const userMessage = { role: "user", content: userText, timestamp: 1 };
+		const prompts: string[] = [];
+		const ctx = ctxWithClassifier('{"risk":"low","authorization":"high","reason":""}') as any;
+		const baseComplete = ctx.modelRegistry.complete;
+		ctx.modelRegistry.complete = async (model: unknown, args: unknown) => {
+			prompts.push(JSON.stringify(args));
+			return baseComplete(model, args);
+		};
+		ctx.sessionManager = {
+			getSessionId: () => "session-rpc-reload-keeps",
+			getBranch: () => [
+				{ type: "message", inputSource: "rpc", message: userMessage },
+			],
+		} as never;
+		input!({ inputId: "input-reload", attribution: "user", source: "rpc", text: userText }, ctx);
+		inputDisposition!({ inputId: "input-reload", disposition: "started" }, ctx);
+		messageStart!({ message: userMessage }, ctx);
+		sessionShutdown!({ type: "session_shutdown", reason: "reload" }, ctx);
+		await toolCall({ toolName: "bash", input: { command: "npm test" } }, ctx);
+		expect(prompts.at(-1)).toContain(userText);
 	});
 
 	test("rpc user attribution does not transfer to a same-text agent message on another branch", async () => {

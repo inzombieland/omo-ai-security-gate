@@ -658,6 +658,8 @@ type ShellCommand = {
 	callParensAfter: boolean;
 	scopeId: number;
 	parentScopeId: number;
+	conditionalBefore: boolean;
+	backgrounded: boolean;
 };
 
 function escapedAt(text: string, index: number): boolean {
@@ -1327,6 +1329,7 @@ function splitShellCommands(tokens: readonly ShellToken[]): ShellCommand[] {
 	const commands: ShellCommand[] = [];
 	let words: string[] = [];
 	let separatorBefore: ShellCommand["separatorBefore"] = "start";
+	let conditionalBefore = false;
 	let hereStrings: string[] = [];
 	let redirectionTargets: ShellCommand["redirectionTargets"] = [];
 	let currentScopeId = 0;
@@ -1334,7 +1337,7 @@ function splitShellCommands(tokens: readonly ShellToken[]): ShellCommand[] {
 	const parentByScope = new Map<number, number>([[0, 0]]);
 	const parenFrames: (number | null)[] = [];
 	const caseStack: { expectingPattern: boolean }[] = [];
-	const flush = (callParensAfter = false) => {
+	const flush = (callParensAfter = false, backgrounded = false) => {
 		if (!words.length) return;
 		const info = shellCommandInfo(words);
 		if (info.name === "case") caseStack.push({ expectingPattern: true });
@@ -1346,6 +1349,8 @@ function splitShellCommands(tokens: readonly ShellToken[]): ShellCommand[] {
 			callParensAfter,
 			scopeId: currentScopeId,
 			parentScopeId: parentByScope.get(currentScopeId) ?? 0,
+			conditionalBefore,
+			backgrounded,
 		});
 		if (info.name === "esac") caseStack.pop();
 		words = [];
@@ -1367,7 +1372,7 @@ function splitShellCommands(tokens: readonly ShellToken[]): ShellCommand[] {
 			continue;
 		}
 		const pipeContinues = !words.length && separatorBefore === "pipe";
-		flush(token.value === "(" && token.adjacentToWord === true);
+		flush(token.value === "(" && token.adjacentToWord === true, token.value === "&");
 		const casePatternClose = token.value === ")" && caseStack[caseStack.length - 1]?.expectingPattern === true;
 		if (casePatternClose) {
 			caseStack[caseStack.length - 1].expectingPattern = false;
@@ -1394,6 +1399,7 @@ function splitShellCommands(tokens: readonly ShellToken[]): ShellCommand[] {
 		}
 		if (token.operator === "pipe") separatorBefore = "pipe";
 		else if (!pipeContinues) separatorBefore = "hard";
+		conditionalBefore = token.value === "&&" || token.value === "||";
 	}
 	flush();
 	return commands;
@@ -2192,10 +2198,18 @@ function analyzeShellText(text: string, depth = 0, cwd?: string, suppressCredent
 			activeScopeId = command.scopeId;
 		}
 		const standaloneAssignments = command.words.every(isShellAssignment);
+		// Taint may only be cleared when the assignment provably runs in the current shell: not in a
+		// subshell/pipeline/background job (all of which isolate it) and not behind &&/|| (which make
+		// it conditional). Otherwise the variable still holds credential material in the real shell.
+		const runsInCurrentShell = command.scopeId === 0
+			&& !command.conditionalBefore
+			&& !command.backgrounded
+			&& command.separatorBefore !== "pipe"
+			&& commands[index + 1]?.separatorBefore !== "pipe";
 		for (const word of command.words) {
 			const assignment = /^([A-Za-z_]\w*)=(.*)$/.exec(word);
 			if (!assignment) continue;
-			if (standaloneAssignments && assignmentClearsCredentialTaint(assignment[2])) taintedVariables.delete(assignment[1]);
+			if (standaloneAssignments && runsInCurrentShell && assignmentClearsCredentialTaint(assignment[2])) taintedVariables.delete(assignment[1]);
 			for (const substitution of substitutionIndexes(assignment[2], "cmdsub")) {
 				const nested = scan.nested[substitution];
 				if (nested && credentialTextHint(nested) && analyzeShellText(nested, depth + 1, dirState.cwd) === CREDENTIAL_READ_STATIC_REASON) {

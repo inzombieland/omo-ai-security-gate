@@ -132,7 +132,7 @@ omo install git:github.com/inzombieland/omo-ai-security-gate
 Для OmO/senpi цепочка моделей классификатора резолвится в таком порядке:
 
 1. `OMO_SECURITY_CLASSIFIER_MODELS` — полное переопределение (список через запятую в формате `provider/id`);
-2. dedicated-запись `agents.omo-ai-security-gate` в `omo.jsonc`/`omo.json` — пользовательский конфиг читается из `~/.omo`, project config из каталогов `.omo` вверх от проекта, более близкие project-слои переопределяют пользовательский и дальние слои;
+2. dedicated-запись `agents.omo-ai-security-gate` в `omo.jsonc`/`omo.json` — пользовательский конфиг читается из `~/.omo`, project config из каталогов `.omo` вверх от проекта, более близкие project-слои переопределяют пользовательский и дальние слои. Как и в самом OMO, слои сначала объединяются, а harness-блоки применяются к объединённому результату: блоки `[native]`/`[senpi]` всегда переопределяют общий shared base независимо от того, в каком слое заданы, а приоритет слоёв действует внутри одного уровня представления;
 3. встроенные дефолты `aiprovider/codex-auto-review,aiprovider/gpt-6.1-terra`;
 4. текущая модель сессии как финальный fallback.
 
@@ -162,7 +162,7 @@ export OMO_SECURITY_CLASSIFIER_MODELS="aiprovider/glm-5.3-flash,aiprovider/deeps
 }
 ```
 
-Запись принимает `models` массивом или singular `model` одним значением. Элементы могут быть строками `provider/id`, bare model id из registry хоста, alias из каталога `models` или объектами вида `{ "model": "provider/id", "reasoning": "low" }`. Reasoning-суффиксы вроде `:low` и `(low)` убираются перед lookup модели. Настройки агента `reasoning`, `temperature` и `max_tokens` намеренно не применяются к классификатору: он всегда использует короткий structured response budget (`maxTokens: 700`).
+Запись принимает `models` массивом или singular `model` одним значением. Если заданы оба, `model` возглавляет цепочку как primary, а элементы `models` следуют за ним как fallback — та же композиция, что использует сам OMO. Элементы могут быть строками `provider/id`, bare model id из registry хоста, alias из каталога `models` или объектами вида `{ "model": "provider/id", "reasoning": "low" }`. Reasoning-суффиксы вроде `:low` и `(low)` убираются перед lookup модели, в том числе у alias каталога. Настройки агента `reasoning`, `temperature` и `max_tokens` намеренно не применяются к классификатору: он всегда использует короткий structured response budget (`maxTokens: 700`).
 
 Подходит любая настроенная в хосте модель — auth берётся из model registry, отдельные ключи не нужны. Pi не читает `omo.jsonc`; в нём действуют те же встроенные дефолты и fallback на текущую модель, но переменная называется `PI_SECURITY_CLASSIFIER_MODELS`:
 

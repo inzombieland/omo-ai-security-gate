@@ -16,21 +16,14 @@ type TrustedRpcInputs = { pendingMessages: object[]; entryIds: Set<string> };
 type PendingRpcInput = {
 	source: string;
 	attribution: unknown;
-	queuedSequence?: number;
+	queued: boolean;
 	preQueuedMessages: object[];
 	preQueuedOverflow: boolean;
 };
 const trustedRpcInputsBySession = new Map<string, TrustedRpcInputs>();
 const pendingInputsBySession = new Map<string, Map<string, PendingRpcInput>>();
 const startedInputIdBySession = new Map<string, string>();
-const inputLifecycleSequenceBySession = new Map<string, number>();
 let processFallbackKey: string | undefined;
-
-function nextInputLifecycleSequence(key: string): number {
-	const sequence = (inputLifecycleSequenceBySession.get(key) ?? 0) + 1;
-	inputLifecycleSequenceBySession.set(key, sequence);
-	return sequence;
-}
 
 function dropStartedInput(key: string, inputId: string | undefined = startedInputIdBySession.get(key)) {
 	if (!inputId) return undefined;
@@ -118,11 +111,10 @@ export default function (pi: ExtensionAPI) {
 	pi.on("input", (event: { inputId?: unknown; attribution?: unknown; source?: unknown; text?: unknown }, ctx: any) => {
 		if (typeof event.source !== "string") return undefined;
 		const key = inputSessionKey(ctx);
-		nextInputLifecycleSequence(key);
 		if (typeof event.inputId === "string") {
 			const pending = pendingInputsBySession.get(key) ?? new Map<string, PendingRpcInput>();
 			if (!pending.has(event.inputId) && pending.size < RPC_USER_INPUTS_CAP) {
-				pending.set(event.inputId, { source: event.source, attribution: event.attribution, preQueuedMessages: [], preQueuedOverflow: false });
+				pending.set(event.inputId, { source: event.source, attribution: event.attribution, queued: false, preQueuedMessages: [], preQueuedOverflow: false });
 				pendingInputsBySession.set(key, pending);
 			}
 			return undefined;
@@ -135,7 +127,6 @@ export default function (pi: ExtensionAPI) {
 	pi.on("input_disposition", (event: { inputId?: unknown; disposition?: unknown }, ctx: any) => {
 		if (typeof event.inputId !== "string") return undefined;
 		const key = inputSessionKey(ctx);
-		const sequence = nextInputLifecycleSequence(key);
 		const pending = pendingInputsBySession.get(key);
 		if (!pending?.has(event.inputId)) return undefined;
 		if (event.disposition === "handled" || event.disposition === "rejected") {
@@ -144,19 +135,25 @@ export default function (pi: ExtensionAPI) {
 		}
 		const record = pending.get(event.inputId)!;
 		if (event.disposition === "queued") {
-			record.queuedSequence = sequence;
+			record.queued = true;
 			return undefined;
 		}
 		if (event.disposition !== "started") return undefined;
 		const previous = startedInputIdBySession.get(key);
 		if (previous && previous !== event.inputId) dropStartedInput(key, previous);
-		if (record.queuedSequence !== undefined && sequence === record.queuedSequence + 1) {
+		if (record.preQueuedMessages.length > 0 || record.preQueuedOverflow) {
+			// A user message_start already arrived for this input before its queued lifecycle
+			// finished: the message was delivered into a turn, so nothing follows `started`.
+			// Correlate the captured message now; several candidates prove nothing and are dropped.
 			pending.delete(event.inputId);
 			if (record.preQueuedMessages.length === 1 && !record.preQueuedOverflow) {
 				attributeInputMessage(ctx, record.preQueuedMessages[0], record);
 			}
 			return undefined;
 		}
+		// senpi emits `started` for a queued input immediately before the message_start that
+		// delivers it into the turn (senpi#4482), so the message is still ahead: remember the
+		// input and let that following message_start correlate it.
 		startedInputIdBySession.set(key, event.inputId);
 		return undefined;
 	});
@@ -169,12 +166,11 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("message_start", (event: { message?: { role?: unknown; content?: unknown } }, ctx: any) => {
 		const key = inputSessionKey(ctx);
-		nextInputLifecycleSequence(key);
 		if (event.message?.role !== "user") return undefined;
 		const inputId = startedInputIdBySession.get(key);
 		const record = dropStartedInput(key, inputId);
 		if (!inputId) {
-			const preQueuedInputs = [...(pendingInputsBySession.get(key)?.values() ?? [])].filter((pending) => pending.queuedSequence === undefined);
+			const preQueuedInputs = [...(pendingInputsBySession.get(key)?.values() ?? [])].filter((pending) => !pending.queued);
 			if (preQueuedInputs.length === 1 && event.message && typeof event.message === "object") {
 				const pending = preQueuedInputs[0];
 				if (pending.preQueuedMessages.length < RPC_USER_INPUTS_CAP) pending.preQueuedMessages.push(event.message as object);
@@ -183,6 +179,17 @@ export default function (pi: ExtensionAPI) {
 			return undefined;
 		}
 		attributeInputMessage(ctx, event.message, record);
+		return undefined;
+	});
+
+	pi.on("session_shutdown", (event: { reason?: unknown }, ctx: any) => {
+		// A reload rebuilds the extension runner while the session itself continues, so its
+		// attribution state must survive; every other reason ends or replaces the session.
+		if (event.reason === "reload") return undefined;
+		const key = inputSessionKey(ctx);
+		trustedRpcInputsBySession.delete(key);
+		pendingInputsBySession.delete(key);
+		startedInputIdBySession.delete(key);
 		return undefined;
 	});
 

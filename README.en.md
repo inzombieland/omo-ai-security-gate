@@ -133,7 +133,7 @@ Restart OmO after installation — extensions load at process startup.
 For OmO/senpi the classifier chain is resolved in this order:
 
 1. `OMO_SECURITY_CLASSIFIER_MODELS` — a complete override (comma-separated list in `provider/id` format);
-2. the dedicated `agents.omo-ai-security-gate` entry in `omo.jsonc`/`omo.json` — user config is read from `~/.omo`, project config from `.omo` directories upward from the project, and nearer project layers override user/farther layers;
+2. the dedicated `agents.omo-ai-security-gate` entry in `omo.jsonc`/`omo.json` — user config is read from `~/.omo`, project config from `.omo` directories upward from the project, and nearer project layers override user/farther layers. As in OMO itself, layers are merged first and harness blocks are applied to the merged result: `[native]`/`[senpi]` blocks always override the shared base regardless of which layer defines them, while layer precedence applies within the same view level;
 3. built-in defaults `aiprovider/codex-auto-review,aiprovider/gpt-6.1-terra`;
 4. the current session model as the final fallback.
 
@@ -163,7 +163,7 @@ Dedicated `omo.jsonc` example:
 }
 ```
 
-The entry accepts `models` as an array or singular `model` as one value. Entries may be `provider/id` strings, bare model ids available in the host registry, catalog aliases from `models`, or objects such as `{ "model": "provider/id", "reasoning": "low" }`. Reasoning suffixes such as `:low` and `(low)` are normalized away for model lookup. Agent `reasoning`, `temperature`, and `max_tokens` settings are intentionally not applied to the classifier: it always uses a short structured response budget (`maxTokens: 700`).
+The entry accepts `models` as an array or singular `model` as one value. When both are present, `model` leads the chain as the primary and `models` entries follow as fallbacks — the same composition OMO itself uses. Entries may be `provider/id` strings, bare model ids available in the host registry, catalog aliases from `models`, or objects such as `{ "model": "provider/id", "reasoning": "low" }`. Reasoning suffixes such as `:low` and `(low)` are normalized away for model lookup, including on catalog aliases. Agent `reasoning`, `temperature`, and `max_tokens` settings are intentionally not applied to the classifier: it always uses a short structured response budget (`maxTokens: 700`).
 
 Any model configured in the host can be used — auth is taken from the model registry, no separate keys needed. Pi does not read `omo.jsonc`; it uses the same built-in defaults and the same fallback to the current model, but the variable is named `PI_SECURITY_CLASSIFIER_MODELS`:
 

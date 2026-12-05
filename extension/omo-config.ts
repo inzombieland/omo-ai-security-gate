@@ -192,11 +192,14 @@ function stripReasoningSuffix(reference: string): string {
 }
 
 function expandCatalogAlias(reference: string, catalog: JsonObject | undefined, seen = new Set<string>()): string | undefined {
-	if (seen.has(reference)) return undefined;
-	if (!catalog) return reference;
-	const entry = catalog[reference];
-	if (!isPlainObject(entry) || typeof entry.model !== "string") return reference;
-	seen.add(reference);
+	// Reasoning suffixes are stripped per lookup step: the gate ignores reasoning anyway, and an
+	// alias referenced as `fast:low` names the same catalog entry as `fast`.
+	const key = stripReasoningSuffix(reference);
+	if (seen.has(key)) return undefined;
+	if (!catalog) return key;
+	const entry = catalog[key];
+	if (!isPlainObject(entry) || typeof entry.model !== "string") return key;
+	seen.add(key);
 	return expandCatalogAlias(entry.model, catalog, seen);
 }
 
@@ -235,8 +238,10 @@ export function loadOmoSecurityGateModelRefs(options: LoaderOptions = {}): strin
 	const agent = agents["omo-ai-security-gate"];
 	if (!isPlainObject(agent)) return [];
 
-	const rawEntries = Array.isArray(agent.models) ? agent.models : agent.model;
-	const entries = Array.isArray(rawEntries) ? rawEntries : rawEntries === undefined ? [] : [rawEntries];
+	// Upstream composition (senpi-task agentModelCandidates): singular `model` is the primary and
+	// leads the chain, `models` entries follow as fallbacks; both fields may coexist after layering.
+	const entries: unknown[] = agent.model === undefined ? [] : [agent.model];
+	if (Array.isArray(agent.models)) entries.push(...agent.models);
 	const catalog = isPlainObject(view.models) ? view.models : undefined;
 	const refs: string[] = [];
 	const seen = new Set<string>();

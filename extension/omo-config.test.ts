@@ -135,6 +135,53 @@ describe("loadOmoSecurityGateModelRefs", () => {
 		expect(refs(project, home)).toEqual(["single/model"]);
 	});
 
+	test("expands catalog aliases referenced with reasoning suffixes", () => {
+		const { home, project } = fixture();
+		writeUserConfig(home, `{
+			"[native]": {
+				"models": {
+					"fast": { "model": "smart:high" },
+					"smart": { "model": "catalog/smart" }
+				},
+				"agents": {
+					"omo-ai-security-gate": {
+						"models": ["fast:low", "smart (low)", "fast"]
+					}
+				}
+			}
+		}`);
+
+		expect(refs(project, home)).toEqual(["catalog/smart"]);
+	});
+
+	test("leads the chain with singular model as primary ahead of models entries", () => {
+		const { home, project } = fixture();
+		writeUserConfig(home, `{
+			"[native]": {
+				"agents": {
+					"omo-ai-security-gate": {
+						"model": "primary/model",
+						"models": ["fallback/one", "primary/model", "fallback/two"]
+					}
+				}
+			}
+		}`);
+
+		expect(refs(project, home)).toEqual(["primary/model", "fallback/one", "fallback/two"]);
+	});
+
+	test("project singular model leads inherited user models fallbacks across layers", () => {
+		const { home, project } = fixture();
+		writeUserConfig(home, `{
+			"[native]": { "agents": { "omo-ai-security-gate": { "models": ["user/model"] } } }
+		}`);
+		writeProjectConfig(project, `{
+			"[native]": { "agents": { "omo-ai-security-gate": { "model": "project/model" } } }
+		}`);
+
+		expect(refs(project, home)).toEqual(["project/model", "user/model"]);
+	});
+
 	test("returns no refs for missing, malformed, or irrelevant config", () => {
 		const { home, project } = fixture();
 		expect(refs(project, home)).toEqual([]);
