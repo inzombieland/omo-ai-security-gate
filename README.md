@@ -164,7 +164,22 @@ export OMO_SECURITY_CLASSIFIER_MODELS="aiprovider/glm-5.3-flash,aiprovider/deeps
 
 Запись принимает `models` массивом или singular `model` одним значением. Если заданы оба, `model` возглавляет цепочку как primary, а элементы `models` следуют за ним как fallback — та же композиция, что использует сам OMO. Элементы могут быть строками `provider/id`, bare model id из registry хоста, alias из каталога `models` или объектами вида `{ "model": "provider/id", "reasoning": "low" }`. Reasoning-суффиксы вроде `:low` и `(low)` убираются перед lookup модели, в том числе у alias каталога. Настройки агента `reasoning`, `temperature` и `max_tokens` намеренно не применяются к классификатору: он всегда использует короткий structured response budget (`maxTokens: 700`).
 
-Подходит любая настроенная в хосте модель — auth берётся из model registry, отдельные ключи не нужны. Pi не читает `omo.jsonc`; в нём действуют те же встроенные дефолты и fallback на текущую модель, но переменная называется `PI_SECURITY_CLASSIFIER_MODELS`:
+Подходит любая настроенная в хосте модель — auth берётся из model registry, отдельные ключи не нужны.
+
+Pi не читает `omo.jsonc`; в нём цепочка резолвится так:
+
+1. `PI_SECURITY_CLASSIFIER_MODELS` — полное переопределение (список через запятую);
+2. ключ `securityGateModels` в `settings.json` — массив строк или строка через запятую. pi сам объединяет глобальный `~/.pi/agent/settings.json` и проектный `.pi/settings.json` (проектный побеждает), причём проектный слой применяется только для доверенных проектов: untrusted-проект не может перенаправить классификатор, а доверенный может — но доверие проекту и так означает доверие его исполняемым `.pi/extensions/`;
+3. те же встроенные дефолты;
+4. текущая модель сессии как финальный fallback.
+
+Пример в `~/.pi/agent/settings.json` (строгий JSON, без комментариев):
+
+```json
+{
+  "securityGateModels": ["cliproxyapi/deepseek-flash", "cliproxyapi/kimi-k3.1-pro"]
+}
+```
 
 ```bash
 export PI_SECURITY_CLASSIFIER_MODELS="aiprovider/codex-auto-review,aiprovider/gpt-6.1-terra"

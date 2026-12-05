@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Added
+
+- Pi classifier model chains can now be configured through the `securityGateModels` key in pi's `settings.json` (array or comma-separated string), merged by pi across the global and trusted project layers. `PI_SECURITY_CLASSIFIER_MODELS` remains the highest-priority override.
+
+## 0.3.0 — 2026-12-05
+
 ### Fixed
 
 - Catalog aliases referenced with a reasoning suffix (for example `fast:low`) now expand to the catalog target instead of degrading to the unresolvable alias name.

@@ -165,7 +165,22 @@ Dedicated `omo.jsonc` example:
 
 The entry accepts `models` as an array or singular `model` as one value. When both are present, `model` leads the chain as the primary and `models` entries follow as fallbacks — the same composition OMO itself uses. Entries may be `provider/id` strings, bare model ids available in the host registry, catalog aliases from `models`, or objects such as `{ "model": "provider/id", "reasoning": "low" }`. Reasoning suffixes such as `:low` and `(low)` are normalized away for model lookup, including on catalog aliases. Agent `reasoning`, `temperature`, and `max_tokens` settings are intentionally not applied to the classifier: it always uses a short structured response budget (`maxTokens: 700`).
 
-Any model configured in the host can be used — auth is taken from the model registry, no separate keys needed. Pi does not read `omo.jsonc`; it uses the same built-in defaults and the same fallback to the current model, but the variable is named `PI_SECURITY_CLASSIFIER_MODELS`:
+Any model configured in the host can be used — auth is taken from the model registry, no separate keys needed.
+
+Pi does not read `omo.jsonc`; its chain resolves in this order:
+
+1. `PI_SECURITY_CLASSIFIER_MODELS` — highest-priority complete override (comma-separated list);
+2. the `securityGateModels` key in `settings.json` — an array of strings or a comma-separated string. pi itself deep-merges the global `~/.pi/agent/settings.json` with the project `.pi/settings.json` (the project layer wins), and it only applies the project layer for trusted projects: an untrusted project cannot redirect the classifier, while a trusted one can — but trusting a project already means trusting its executable `.pi/extensions/`;
+3. the same built-in defaults;
+4. the current session model as the final fallback.
+
+Example in `~/.pi/agent/settings.json` (strict JSON, no comments):
+
+```json
+{
+  "securityGateModels": ["cliproxyapi/deepseek-flash", "cliproxyapi/kimi-k3.1-pro"]
+}
+```
 
 ```bash
 export PI_SECURITY_CLASSIFIER_MODELS="aiprovider/codex-auto-review,aiprovider/gpt-6.1-terra"

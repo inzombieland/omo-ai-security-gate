@@ -27,6 +27,7 @@ import { loadOmoSecurityGateModelRefs } from "./omo-config.ts";
 export interface GateAPI {
 	on(event: "tool_call" | "tool_result", handler: (event: any, ctx: any) => any): unknown;
 	getAllTools?: () => any[];
+	getSettings?: () => unknown;
 }
 
 export interface GateOptions {
@@ -76,11 +77,28 @@ export function registerGate(pi: GateAPI, options: GateOptions): void {
 		}
 	}
 
+	// pi has no omo.jsonc; its extensions read custom keys of the effective
+	// settings.json through pi.getSettings(). pi deep-merges the project layer only
+	// for trusted projects, so an untrusted project cannot redirect the classifier.
+	function piSettingsModelRefs(): string[] {
+		if (typeof pi.getSettings !== "function") return [];
+		try {
+			const value = (pi.getSettings() as Record<string, unknown> | undefined)?.securityGateModels;
+			const refs = Array.isArray(value) ? value : typeof value === "string" ? value.split(",") : [];
+			return refs.filter((ref): ref is string => typeof ref === "string").map((ref) => ref.trim()).filter(Boolean);
+		} catch {
+			return [];
+		}
+	}
+
 	function configuredModelRefs(ctx: any): string[] {
 		const override = process.env[`${options.envPrefix}_SECURITY_CLASSIFIER_MODELS`];
 		if (override !== undefined) return override.split(",");
 		if (options.envPrefix === "OMO") {
 			const configured = loadOmoSecurityGateModelRefs({ cwd: ctx.cwd });
+			if (configured.length > 0) return configured;
+		} else {
+			const configured = piSettingsModelRefs();
 			if (configured.length > 0) return configured;
 		}
 		return DEFAULT_MODEL_REFS.split(",");

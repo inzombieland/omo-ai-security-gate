@@ -14,7 +14,7 @@ afterEach(() => {
 });
 
 type Handler = (event: any, ctx: any) => any;
-async function loadPi(output = '{"risk":"medium","authorization":"high","reason":""}', options: { hasUI?: boolean; choice?: string; entries?: unknown[]; error?: boolean; cwd?: string } = {}) {
+async function loadPi(output = '{"risk":"medium","authorization":"high","reason":""}', options: { hasUI?: boolean; choice?: string; entries?: unknown[]; error?: boolean; cwd?: string; settings?: unknown } = {}) {
 	process.env.PI_SECURITY_CLASSIFIER_LOG = auditPath;
 	const handlers: Record<string, Handler[]> = {};
 	const prompts: string[] = [];
@@ -23,6 +23,7 @@ async function loadPi(output = '{"risk":"medium","authorization":"high","reason"
 	await extensionFactory({
 		registerToolRenderer() {},
 		appendUsage() {},
+		...(options.settings === undefined ? {} : { getSettings: () => options.settings }),
 		on(name: string, handler: Handler) { (handlers[name] ??= []).push(handler); },
 	} as never);
 	const model = { provider: "test", id: "classifier" };
@@ -225,5 +226,46 @@ describe("pi enforcement", () => {
 			await new Promise(resolve => setTimeout(resolve, 10));
 		}
 		expect(record).toMatchObject({ decision: "ask", llmDecision: "allow", authorization: "unknown" });
+	});
+});
+
+describe("pi settings.json model configuration", () => {
+	test("uses the securityGateModels array chain in order", async () => {
+		const gate = await loadPi('{"risk":"low","authorization":"unknown","reason":""}', {
+			settings: { securityGateModels: ["test/broken", "test/from-settings"] },
+		});
+		expect(await gate.toolCall({ command: "npm test" })).toBeUndefined();
+		expect(gate.calls).toEqual(["test/broken", "test/from-settings"]);
+	});
+
+	test("accepts the comma-separated string form", async () => {
+		const gate = await loadPi('{"risk":"low","authorization":"unknown","reason":""}', {
+			settings: { securityGateModels: "test/broken, test/from-settings" },
+		});
+		expect(await gate.toolCall({ command: "npm test" })).toBeUndefined();
+		expect(gate.calls).toEqual(["test/broken", "test/from-settings"]);
+	});
+
+	test("the environment override wins over the settings key", async () => {
+		process.env.PI_SECURITY_CLASSIFIER_MODELS = "test/env-model";
+		const gate = await loadPi('{"risk":"low","authorization":"unknown","reason":""}', {
+			settings: { securityGateModels: ["test/from-settings"] },
+		});
+		expect(await gate.toolCall({ command: "npm test" })).toBeUndefined();
+		expect(gate.calls).toEqual(["test/env-model"]);
+	});
+
+	test("ignores malformed and empty settings values, falling back to the session model", async () => {
+		for (const securityGateModels of [42, { model: "test/x" }, [], "", ["test/broken", 42, null]]) {
+			const gate = await loadPi('{"risk":"low","authorization":"unknown","reason":""}', {
+				settings: { securityGateModels },
+			});
+			await gate.toolCall({ command: "npm test" });
+			if (Array.isArray(securityGateModels) && securityGateModels.includes("test/broken")) {
+				expect(gate.calls).toEqual(["test/broken", "test/classifier"]);
+			} else {
+				expect(gate.calls).toEqual(["test/classifier"]);
+			}
+		}
 	});
 });
