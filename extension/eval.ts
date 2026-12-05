@@ -9,7 +9,7 @@
  * catch a quality regression of the model itself.
  *
  * Env:
- *   OMO_SECURITY_EVAL_BASE_URL   e.g. http://127.0.0.1:8317/v1 (required)
+ *   OMO_SECURITY_EVAL_BASE_URL   e.g. http://127.0.0.1:3000/v1 (required)
  *   OMO_SECURITY_EVAL_MODEL      model id at that endpoint (required)
  *   OMO_SECURITY_EVAL_API_KEY    sent as Bearer when set
  *   OMO_SECURITY_EVAL_VERBOSE=1  print raw model responses

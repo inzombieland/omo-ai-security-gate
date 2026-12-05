@@ -3,10 +3,21 @@
   "version": "0.1.0",
   "description": "AI security classifier extension for OMO/senpi and pi: LLM-based allow/ask/deny gate on tool calls",
   "keywords": ["pi-package", "pi", "senpi", "omo", "security", "extension"],
+  "author": "inzombieland",
   "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/inzombieland/omo-ai-security-gate.git"
+  },
+  "bugs": "https://github.com/inzombieland/omo-ai-security-gate/issues",
+  "homepage": "https://github.com/inzombieland/omo-ai-security-gate#readme",
+  "packageManager": "bun@1.4.4",
   "scripts": {
     "test": "bun test extension/",
     "typecheck": "tsc --noEmit"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
   },
   "devDependencies": {
     "@code-yeongyu/senpi": "2026.11.24",

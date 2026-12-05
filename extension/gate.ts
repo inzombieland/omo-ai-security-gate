@@ -43,7 +43,7 @@ export function gateDisabled(prefix: GateOptions["envPrefix"]): boolean {
 export function registerGate(pi: GateAPI, options: GateOptions): void {
 	if (gateDisabled(options.envPrefix)) return;
 
-	const DEFAULT_MODEL_REFS = "cliproxyapi/codex-auto-review,cliproxyapi/gpt-6.1-terra";
+	const DEFAULT_MODEL_REFS = "aiprovider/codex-auto-review,aiprovider/gpt-6.1-terra";
 
 	function auditPath(): string {
 		return process.env[`${options.envPrefix}_SECURITY_CLASSIFIER_LOG`] ?? join(options.agentDir, "security-classifier.log");

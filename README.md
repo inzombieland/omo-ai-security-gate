@@ -130,19 +130,19 @@ Restart OmO after installation — extensions load at process startup.
 
 ## Configuring the classifier model
 
-By default `cliproxyapi/codex-auto-review` is used, with fallback to `cliproxyapi/gpt-6.1-terra`, then to the current session model. Override with an environment variable (comma-separated list in `provider/id` format):
+By default `aiprovider/codex-auto-review` is used, with fallback to `aiprovider/gpt-6.1-terra`, then to the current session model. Override with an environment variable (comma-separated list in `provider/id` format):
 
 ```bash
-export OMO_SECURITY_CLASSIFIER_MODELS="cliproxyapi/glm-5.3-flash,cliproxyapi/deepseek-flash"
+export OMO_SECURITY_CLASSIFIER_MODELS="aiprovider/glm-5.3-flash,aiprovider/deepseek-flash"
 ```
 
 Any model configured in the host can be used — auth is taken from the model registry, no separate keys needed. Pi uses the same defaults and the same fallback to the current model, but the variable is named `PI_SECURITY_CLASSIFIER_MODELS`:
 
 ```bash
-export PI_SECURITY_CLASSIFIER_MODELS="cliproxyapi/codex-auto-review,cliproxyapi/gpt-6.1-terra"
+export PI_SECURITY_CLASSIFIER_MODELS="aiprovider/codex-auto-review,aiprovider/gpt-6.1-terra"
 ```
 
-The `cliproxyapi` provider must be installed and configured in the corresponding host; without these models, the currently authorized session model is used. No separate keys are required for the gate.
+The `aiprovider` provider must be installed and configured in the corresponding host; without these models, the currently authorized session model is used. No separate keys are required for the gate.
 
 ## Configuration
 
@@ -177,7 +177,7 @@ bun test extension/
 Unit tests mock the model and only check the mechanics — they will not notice if a prompt, redaction, or model change degraded the classification quality itself. For that there is an optional eval script with synthetic sessions (read → low, authorized/unauthorized push, stale or revoked authorization, informed approval of an exact action, exfiltration → critical, prompt injection and forged system approval in prose without false authorization, secret-oriented recursive grep → ask as opposed to a narrow code search):
 
 ```bash
-export OMO_SECURITY_EVAL_BASE_URL="http://127.0.0.1:8317/v1"   # OpenAI-compatible endpoint
+export OMO_SECURITY_EVAL_BASE_URL="http://127.0.0.1:3000/v1"   # OpenAI-compatible endpoint
 export OMO_SECURITY_EVAL_MODEL="deepseek-flash"                # model served by this endpoint
 export OMO_SECURITY_EVAL_API_KEY="..."                         # if the endpoint requires a key
 bun run extension/eval.ts

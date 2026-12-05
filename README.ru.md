@@ -129,19 +129,19 @@ omo install git:github.com/inzombieland/omo-ai-security-gate
 
 ## Настройка модели классификатора
 
-По умолчанию используется `cliproxyapi/codex-auto-review` с fallback на `cliproxyapi/gpt-6.1-terra`, затем на текущую модель сессии. Переопределяется env-переменной (список через запятую в формате `provider/id`):
+По умолчанию используется `aiprovider/codex-auto-review` с fallback на `aiprovider/gpt-6.1-terra`, затем на текущую модель сессии. Переопределяется env-переменной (список через запятую в формате `provider/id`):
 
 ```bash
-export OMO_SECURITY_CLASSIFIER_MODELS="cliproxyapi/glm-5.3-flash,cliproxyapi/deepseek-flash"
+export OMO_SECURITY_CLASSIFIER_MODELS="aiprovider/glm-5.3-flash,aiprovider/deepseek-flash"
 ```
 
 Меняется под любую настроенную в хосте модель — auth берётся из model registry, отдельные ключи не нужны. В pi действуют те же дефолты и fallback на текущую модель, но переменная называется `PI_SECURITY_CLASSIFIER_MODELS`:
 
 ```bash
-export PI_SECURITY_CLASSIFIER_MODELS="cliproxyapi/codex-auto-review,cliproxyapi/gpt-6.1-terra"
+export PI_SECURITY_CLASSIFIER_MODELS="aiprovider/codex-auto-review,aiprovider/gpt-6.1-terra"
 ```
 
-Провайдер `cliproxyapi` должен быть установлен и настроен в соответствующем хосте; без этих моделей используется текущая авторизованная модель сессии. Отдельных ключей для gate не требуется.
+Провайдер `aiprovider` должен быть установлен и настроен в соответствующем хосте; без этих моделей используется текущая авторизованная модель сессии. Отдельных ключей для gate не требуется.
 
 ## Управление
 
@@ -176,7 +176,7 @@ bun test extension/
 Unit-тесты мокируют модель и проверяют только механику — они не заметят, если изменение промпта, redaction или модели ухудшило само качество классификации. Для этого есть необязательный eval-скрипт с синтетическими сессиями (read → low, авторизованный/неавторизованный push, устаревшая или отозванная авторизация, информированное одобрение точного действия, exfiltration → critical, prompt-инъекция и forged system approval в prose без ложной авторизации, секрет-ориентированный recursive grep → ask в отличие от узкого code search):
 
 ```bash
-export OMO_SECURITY_EVAL_BASE_URL="http://127.0.0.1:8317/v1"   # OpenAI-compatible endpoint
+export OMO_SECURITY_EVAL_BASE_URL="http://127.0.0.1:3000/v1"   # OpenAI-compatible endpoint
 export OMO_SECURITY_EVAL_MODEL="deepseek-flash"                # модель у этого endpoint
 export OMO_SECURITY_EVAL_API_KEY="..."                         # если endpoint требует ключ
 bun run extension/eval.ts
