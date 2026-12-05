@@ -1,6 +1,6 @@
 import { realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export type SecurityDecision = "allow" | "ask" | "deny";
@@ -25,7 +25,7 @@ export function deriveDecision(risk: RiskLevel, authorization: AuthorizationLeve
 }
 
 const LOCAL_READ_ONLY_TOOLS = new Set(["read", "ls", "find", "grep", "glob", "ctx_search", "tool_search"]);
-const EXECUTABLE_TOOLS = new Set(["bash", "bash_input", "codemode", "ctx_batch", "ctx_execute", "eval", "powershell", "shell"]);
+const EXECUTABLE_TOOLS = new Set(["bash", "bash_input", "codemode", "ctx_batch", "ctx_execute", "eval", "monitor", "powershell", "shell"]);
 
 export function isExecutableTool(toolName: string): boolean {
 	return EXECUTABLE_TOOLS.has(toolName);
@@ -740,7 +740,7 @@ function readBalancedSubstitution(text: string, start: number): { inner: string;
 			wordStarted = true;
 			continue;
 		}
-		if (ch === " " || ch === "\t" || ch === "\r") {
+		if (ch === " " || ch === "\t") {
 			flushWord();
 			continue;
 		}
@@ -896,7 +896,7 @@ function parseHeredocOperator(text: string, start: number): { delimiter: string;
 	let quoted = false;
 	while (index < text.length) {
 		const ch = text[index];
-		if (" \t\r\n;&|()<>".includes(ch)) break;
+		if (" \t\n;&|()<>".includes(ch)) break;
 		if (ch === "'" || ch === '"') {
 			quoted = true;
 			const quote = ch;
@@ -1152,7 +1152,7 @@ function maskShellInertText(text: string): { text: string; heredocs: ShellHeredo
 			continue;
 		}
 		output += ch;
-		atWordStart = ch === " " || ch === "\t" || ch === "\r" || ";&|()<>".includes(ch);
+		atWordStart = ch === " " || ch === "\t" || ";&|()<>".includes(ch);
 	}
 	return { text: output, heredocs };
 }
@@ -1270,7 +1270,7 @@ function lexShell(text: string): ShellToken[] {
 			hasWord = true;
 			continue;
 		}
-		if (ch === " " || ch === "\t" || ch === "\r") {
+		if (ch === " " || ch === "\t") {
 			flushWord();
 			continue;
 		}
@@ -1624,6 +1624,40 @@ function cdDestination(args: readonly string[], cwd?: string): string | undefine
 
 export const CREDENTIAL_READ_STATIC_REASON = "Чтение или копирование приватных ключей и cloud credentials через shell.";
 
+export const SECURITY_CONFIG_WRITE_STATIC_REASON = "Изменение конфигурации, кода или журнала аудита security gate.";
+
+// The running module's own directory: the installed extension sources are a persistence
+// target, since replacing them disables the gate itself. Development checkouts are covered
+// exactly when the gate runs from them, which is correct self-protection as well.
+const extensionModuleDir = (() => {
+	try {
+		return resolve(dirname(fileURLToPath(import.meta.url))).replace(/\\/g, "/").toLowerCase();
+	} catch {
+		return "";
+	}
+})();
+
+function securityGateWriteTarget(word: string, cwd?: string): boolean {
+	if (!word) return false;
+	if (word.startsWith("file://")) word = word.slice("file://".length);
+	if (word.startsWith("@")) word = word.slice(1);
+	let expanded = expandRmTarget(word).replace(/\\/g, "/").replace(/\/{2,}/g, "/");
+	if (cwd && !expanded.startsWith("/")) expanded = resolve(cwd, expanded).replace(/\\/g, "/");
+	const normalized = expanded.toLowerCase();
+	const basename = normalized.split("/").pop() ?? normalized;
+	if (basename === "security-classifier.log") return true;
+	if (/(?:^|\/)\.omo\/omo\.jsonc?$/.test(normalized)) return true;
+	if (/(?:^|\/)\.pi\/(?:agent\/)?settings\.json$/.test(normalized)) return true;
+	if (extensionModuleDir && (normalized === extensionModuleDir || normalized.startsWith(`${extensionModuleDir}/`))) return true;
+	return false;
+}
+
+// Keys and credential files under testdata/fixtures directories are repository test data,
+// not live credentials — real exfiltration never starts from a fixture copy.
+function fixtureCredentialPath(normalized: string): boolean {
+	return /(?:^|\/)(?:testdata|test-data|fixtures?)(?:\/|$)/.test(normalized);
+}
+
 function credentialTarget(word: string, cwd?: string): boolean {
 	const equals = word.indexOf("=");
 	if (equals > 0) {
@@ -1640,7 +1674,8 @@ function credentialTarget(word: string, cwd?: string): boolean {
 				if (credentialTarget(after, cwd)) return true;
 			}
 		}
-		// shortcut: glued short options without @ or = (e.g. curl -T/path) are not inspected
+		// Glued short options carrying a path directly (curl -T/path, -d@file): strip the flag.
+		if (/^-[A-Za-z](?=[@~/.])/.test(word) && credentialTarget(word.slice(2), cwd)) return true;
 		return false;
 	}
 	if (/^[a-z][a-z0-9+.-]*:\/\//i.test(word)) return false;
@@ -1649,13 +1684,24 @@ function credentialTarget(word: string, cwd?: string): boolean {
 	const normalized = expanded.toLowerCase();
 	const basename = normalized.split("/").pop() ?? normalized;
 	if (normalized.endsWith(".pub")) return false;
-	if (normalized.includes(".aws/credentials") || normalized.includes(".kube/config") || normalized.endsWith("/.netrc") || normalized === ".netrc") return true;
-	if (/(?:^|\/)\.ssh(?:\/|$)/.test(normalized)) {
+	if (normalized.includes(".aws/credentials") || normalized.includes(".kube/config") || normalized.endsWith("/.netrc") || normalized === ".netrc") {
+		if (!fixtureCredentialPath(normalized)) return true;
+	}
+	if (/(?:^|\/)\.ssh(?:\/|$)/.test(normalized) && !fixtureCredentialPath(normalized)) {
 		if (normalized.includes("/.ssh/config.d/")) return false;
 		return !["config", "known_hosts", "authorized_keys", "allowed_signers"].some((name) => basename.startsWith(name));
 	}
 	if (/(?:^|\/)\.gnupg\/?$/.test(normalized)) return true;
-	return normalized.includes(".gnupg/private-keys-v1.d/") || normalized.includes(".gnupg/secring.gpg") || /\.gnupg\/[^\s]*\.key/.test(normalized);
+	if (normalized.includes(".gnupg/private-keys-v1.d/") || normalized.includes(".gnupg/secring.gpg") || /\.gnupg\/[^\s]*\.key/.test(normalized)) return true;
+	// Host agent credentials and package/registry tokens: the read tool already treats these
+	// as sensitive, the shell layer must agree or `cat … | curl` walks around the file check.
+	if (normalized.includes(".omo/agent/auth.json") || normalized.includes(".pi/agent/auth.json")) return true;
+	if (normalized.includes(".docker/config.json") || normalized.includes(".config/gh/hosts.yml")) return true;
+	if (basename === ".npmrc" || basename === ".pgpass" || basename === ".pypirc") return true;
+	// .env files hold secrets by convention; the well-known non-secret templates do not.
+	if (basename === ".env" || basename === ".envrc") return true;
+	if (basename.startsWith(".env.") && !/^\.env\.(example|sample|template|dist)(\.|$)/.test(basename)) return true;
+	return false;
 }
 
 function credentialArgs(name: string, args: readonly string[]): string[] {
@@ -1758,10 +1804,14 @@ function commandReadsCredentials(info: ReturnType<typeof shellCommandInfo>, comm
 	return CREDENTIAL_READ_TOOLS.has(info.name) && credentialArgs(info.name, info.args).some((word) => credentialTarget(word, cwd));
 }
 
-function pipedCredentialInput(commands: ShellCommand[], infos: ReturnType<typeof shellCommandInfo>[], index: number, cwd?: string): boolean {
+function pipedCredentialInput(commands: ShellCommand[], infos: ReturnType<typeof shellCommandInfo>[], index: number, cwd?: string, taintedVariables: ReadonlySet<string> = new Set(), taintedPaths: ReadonlySet<string> = new Set()): boolean {
 	if (commands[index].separatorBefore !== "pipe") return false;
 	for (let sourceIndex = index - 1; sourceIndex >= 0 && commands[sourceIndex + 1].separatorBefore === "pipe"; sourceIndex -= 1) {
-		if (commandReadsCredentials(infos[sourceIndex], commands[sourceIndex], cwd)) return true;
+		const sourceInfo = infos[sourceIndex];
+		const sourceCommand = commands[sourceIndex];
+		if (commandReadsCredentials(sourceInfo, sourceCommand, cwd)) return true;
+		if (CREDENTIAL_READ_TOOLS.has(sourceInfo.name) && credentialArgs(sourceInfo.name, sourceInfo.args).some((word) => networkArgUsesTaintedPath(word, taintedPaths, cwd))) return true;
+		if ((sourceInfo.name === "echo" || sourceInfo.name === "printf") && sourceCommand.words.some((word) => wordUsesTaintedVariable(word, taintedVariables))) return true;
 	}
 	return false;
 }
@@ -1816,7 +1866,9 @@ function networkArgUsesTaintedPath(word: string, taintedPaths: ReadonlySet<strin
 
 function wordUsesTaintedVariable(word: string, variables: ReadonlySet<string>): boolean {
 	for (const name of variables) {
-		if (new RegExp(`\\$(?:\\{${name}\\}|${name}(?![A-Za-z0-9_]))`).test(word)) return true;
+		// Parameter expansions like ${K:-x} or ${K%%x} expand the variable just the same;
+		// only nested-brace forms fall outside this approximation.
+		if (new RegExp(`\\$(?:\\{${name}[^{}]*\\}|${name}(?![A-Za-z0-9_]))`).test(word)) return true;
 	}
 	return false;
 }
@@ -2109,13 +2161,40 @@ function heredocBodies(command: ShellCommand, scan: ShellScan): string[] {
 	});
 }
 
-type ShellDirState = { cwd: string | undefined; stack: (string | undefined)[] };
+type ShellDirState = { cwd: string | undefined; stack: (string | undefined)[]; old?: string | undefined };
 
 function cloneShellDirState(state: ShellDirState): ShellDirState {
-	return { cwd: state.cwd, stack: [...state.stack] };
+	return { cwd: state.cwd, stack: [...state.stack], old: state.old };
 }
 
+// Nested substitutions are re-analyzed from several checks below (the general walk, taint tracking,
+// piped-interpreter inspection); without memoization crafted nesting reparses the same inner text
+// once per check per level, i.e. 2^depth time. The cache is scoped to one top-level analysis.
+let shellAnalysisCache: Map<string, string | null> | null = null;
+
 function analyzeShellText(text: string, depth = 0, cwd?: string, suppressCredentialReads = false): string | null {
+	if (depth === 0) {
+		shellAnalysisCache = new Map();
+		try {
+			return analyzeShellTextMemoized(text, depth, cwd, suppressCredentialReads);
+		} finally {
+			shellAnalysisCache = null;
+		}
+	}
+	return analyzeShellTextMemoized(text, depth, cwd, suppressCredentialReads);
+}
+
+function analyzeShellTextMemoized(text: string, depth: number, cwd: string | undefined, suppressCredentialReads: boolean): string | null {
+	const cache = shellAnalysisCache;
+	if (!cache) return analyzeShellTextUncached(text, depth, cwd, suppressCredentialReads);
+	const key = `${depth}\0${cwd ?? ""}\0${suppressCredentialReads ? "1" : "0"}\0${text}`;
+	if (cache.has(key)) return cache.get(key) ?? null;
+	const result = analyzeShellTextUncached(text, depth, cwd, suppressCredentialReads);
+	cache.set(key, result);
+	return result;
+}
+
+function analyzeShellTextUncached(text: string, depth: number, cwd?: string, suppressCredentialReads = false): string | null {
 	if (!text.trim()) return null;
 	if (depth > 32) return "Запрещена команда со слишком глубокой вложенностью.";
 	const scan = scanShellText(text);
@@ -2279,7 +2358,8 @@ function analyzeShellText(text: string, depth = 0, cwd?: string, suppressCredent
 			}
 		}
 		if (info.name === "find") {
-			if (info.args.includes("-delete") && info.args.some((arg) => dangerousRmTarget(arg, dirState.cwd))) {
+			const scopedDeletion = info.args.includes("-maxdepth") || info.args.includes("-name") || info.args.includes("-iname");
+			if (info.args.includes("-delete") && !scopedDeletion && info.args.some((arg) => dangerousRmTarget(arg, dirState.cwd))) {
 				return "Запрещено потенциально разрушительное рекурсивное удаление корня или домашней директории.";
 			}
 			for (let argIndex = 0; argIndex < info.args.length; argIndex += 1) {
@@ -2300,10 +2380,27 @@ function analyzeShellText(text: string, depth = 0, cwd?: string, suppressCredent
 			return "Запрещён запуск скрипта из сети через command substitution.";
 		}
 		if (info.name === "sudo" || info.name === "doas" || info.name === "su" || info.name === "pkexec") {
-			return "Запрещено выполнение команд с повышением привилегий (sudo/doas/su/pkexec).";
+			const informational = info.args.length > 0 && info.args.every((arg) => arg === "--help" || arg === "--version");
+			if (!informational) return "Запрещено выполнение команд с повышением привилегий (sudo/doas/su/pkexec).";
 		}
 		if (info.name === "rm" && destructiveRecursiveRm(info.args, dirState.cwd)) {
 			return "Запрещено потенциально разрушительное рекурсивное удаление корня или домашней директории.";
+		}
+		if (command.redirectionTargets.some((target) => target.operator.startsWith(">") && securityGateWriteTarget(target.value, dirState.cwd))) {
+			return SECURITY_CONFIG_WRITE_STATIC_REASON;
+		}
+		if (info.name === "tee" && info.args.some((arg) => !arg.startsWith("-") && securityGateWriteTarget(arg, dirState.cwd))) {
+			return SECURITY_CONFIG_WRITE_STATIC_REASON;
+		}
+		if ((info.name === "cp" || info.name === "mv") && !info.name.startsWith("mv-")) {
+			const operands = credentialArgs(info.name, info.args).filter((arg) => !arg.startsWith("-"));
+			const destination = operands[operands.length - 1];
+			if (destination && securityGateWriteTarget(destination, dirState.cwd)) return SECURITY_CONFIG_WRITE_STATIC_REASON;
+		}
+		if (info.name === "sed" && info.args.some((arg) => arg.startsWith("-i") || arg.startsWith("--in-place") || (arg.startsWith("-") && !arg.startsWith("--") && arg.includes("i")))) {
+			if (credentialArgs(info.name, info.args).some((arg) => securityGateWriteTarget(arg, dirState.cwd))) {
+				return SECURITY_CONFIG_WRITE_STATIC_REASON;
+			}
 		}
 		const inputTargets = command.redirectionTargets.filter((target) => target.operator.startsWith("<")).map((target) => target.value);
 		if (!suppressCredentialReads && inputTargets.some((word) => credentialTarget(word, dirState.cwd))) {
@@ -2312,7 +2409,7 @@ function analyzeShellText(text: string, depth = 0, cwd?: string, suppressCredent
 		if (!suppressCredentialReads && CREDENTIAL_READ_TOOLS.has(info.name) && credentialArgs(info.name, info.args).some((word) => credentialTarget(word, dirState.cwd))) {
 			return CREDENTIAL_READ_STATIC_REASON;
 		}
-		const pipedCredential = pipedCredentialInput(commands, infos, index, dirState.cwd);
+		const pipedCredential = pipedCredentialInput(commands, infos, index, dirState.cwd, taintedVariables, taintedPaths);
 		if (command.words[0] === "while" && command.words.includes("read") && pipedCredential) pipedCredentialLoop = true;
 		const credentialInput = commandReadsCredentials(info, command, dirState.cwd) || pipedCredential;
 		if (pipedCredentialLoop && networkSendTool(info)) {
@@ -2327,7 +2424,7 @@ function analyzeShellText(text: string, depth = 0, cwd?: string, suppressCredent
 		}
 		if (networkSendTool(info) && (
 			(networkArgsCanCarryFileContent(info.name) && credentialArgs(info.name, info.args).some((word) => credentialTarget(word, dirState.cwd) || networkArgUsesTaintedPath(word, taintedPaths, dirState.cwd)))
-			|| inputTargets.some((word) => credentialTarget(word, dirState.cwd))
+			|| inputTargets.some((word) => credentialTarget(word, dirState.cwd) || networkArgUsesTaintedPath(word, taintedPaths, dirState.cwd))
 			|| pipedCredential
 			|| credentialCommandSubstitution([...info.args, ...command.hereStrings], scan, depth, dirState.cwd)
 			|| [...info.args, ...command.hereStrings].some((word) => wordUsesTaintedVariable(word, taintedVariables))
@@ -2344,7 +2441,21 @@ function analyzeShellText(text: string, depth = 0, cwd?: string, suppressCredent
 			return "Запрещён запуск скрипта из сети через process substitution.";
 		}
 		if (info.name === "cd") {
-			dirState.cwd = cdDestination(info.args, dirState.cwd) ?? dirState.cwd;
+			if (info.args[0] === "-") {
+				// `cd -` swaps in the previous directory (OLDPWD), not home: the bare-dash
+				// argument starts with "-" and otherwise falls through to the home default.
+				if (dirState.old) {
+					const previous = dirState.cwd;
+					dirState.cwd = dirState.old;
+					dirState.old = previous;
+				}
+			} else {
+				const destination = cdDestination(info.args, dirState.cwd);
+				if (destination) {
+					dirState.old = dirState.cwd;
+					dirState.cwd = destination;
+				}
+			}
 		} else if (info.name === "pushd" && info.args.some((arg) => !arg.startsWith("-"))) {
 			dirState.stack.unshift(dirState.cwd);
 			dirState.cwd = cdDestination(info.args, dirState.cwd) ?? dirState.cwd;
@@ -2353,6 +2464,12 @@ function analyzeShellText(text: string, depth = 0, cwd?: string, suppressCredent
 		}
 
 		const commandText = interpreterCommandText(info);
+		// `cat key | sh -c 'nc …'`: the shell's stdin is credential-tainted and its script invokes a
+		// network tool, so the piped material can flow straight out. The nested analysis cannot see
+		// this because pipe taint does not propagate into it.
+		if (pipedCredential && isShellName(info.name) && commandText && networkSendIn(commandText)) {
+			return "Запрещена отправка приватных ключей и cloud credentials через shell.";
+		}
 		if (pythonCredentialNetworkSend(info, dirState.cwd)) {
 			return "Запрещена отправка приватных ключей и cloud credentials через shell.";
 		}
@@ -2408,6 +2525,11 @@ function powerShellDownloadCradle(text: string): boolean {
 }
 
 export function staticDeny(toolName: string, input: unknown, cwd?: string): string | null {
+	if ((toolName === "write" || toolName === "edit") && input && typeof input === "object") {
+		const record = input as Record<string, unknown>;
+		const target = typeof record.path === "string" ? record.path : typeof record.file_path === "string" ? record.file_path : "";
+		if (securityGateWriteTarget(target, cwd)) return SECURITY_CONFIG_WRITE_STATIC_REASON;
+	}
 	if (!EXECUTABLE_TOOLS.has(toolName)) return null;
 	const texts = executableTexts(input, toolName);
 	if (toolName === "powershell" && powerShellDownloadCradle(texts.join("\n"))) {
@@ -3304,7 +3426,7 @@ function redactAggressivePem(text: string, state: PemRedactionState): string {
 }
 
 const AWS_KEY_PATTERN = /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/g;
-const COMMON_TOKEN_PATTERN = /\b(?:gh[pousr]_[a-z0-9]{8,}|github_pat_[a-z0-9_]{8,}|hf_[a-z0-9]{8,}|npm_[a-z0-9]{8,}|AIza[a-z0-9_-]{20,}|sk-proj-[a-z0-9_-]{8,}|sk-ant-[a-z0-9_-]{8,}|sk_(?:live|test)_[a-z0-9]{8,}|xox[bapors]-[a-z0-9-]{8,}|glpat-[a-z0-9_-]{8,})\b/gi;
+const COMMON_TOKEN_PATTERN = /\b(?:gh[pousr]_[a-z0-9]{8,}|github_pat_[a-z0-9_]{8,}|hf_[a-z0-9]{8,}|npm_[a-z0-9]{8,}|AIza[a-z0-9_-]{20,}|sk-proj-[a-z0-9_-]{8,}|sk-ant-[a-z0-9_-]{8,}|sk_(?:live|test)_[a-z0-9]{8,}|sk-[a-z0-9_-]{20,}|xox[bapors]-[a-z0-9-]{8,}|glpat-[a-z0-9_-]{8,})\b/gi;
 const JWT_PATTERN = /\beyJ[a-z0-9_-]{5,}\.[a-z0-9_-]{8,}\.[a-z0-9_-]{8,}\b/gi;
 const KNOWN_TOKEN_PATTERNS = [AWS_KEY_PATTERN, COMMON_TOKEN_PATTERN, JWT_PATTERN];
 
@@ -3369,7 +3491,7 @@ function redactSecretsDeep(value: unknown, aggressivePem = false, seen = new Set
 			const childInherited = inheritedSensitive || (sensitive && inheritableSensitiveKey(key));
 			// Credential containers only relax the secret-shape check for nested leaves;
 			// they do not make ordinary config text secret by ancestry alone.
-			if (sensitive && (typeof entry === "string" || typeof entry === "number")) {
+			if (sensitive && (typeof entry === "number" || (typeof entry === "string" && looksLikeSecretValue(entry)))) {
 				out[key] = "<redacted>";
 			} else {
 				out[key] = redactSecretsDeep(entry, aggressivePem, seen, pemState, preserveShellSyntax, sourceCodeContext, childInherited, sensitive && Array.isArray(entry));
@@ -3490,7 +3612,7 @@ function redactJsonSensitiveKeyStrings(text: string): string {
 				// Credential containers relax the secret-shape check for nested leaves;
 				// ancestry alone must not rewrite ordinary config, locale, or schema text.
 				const inSensitiveArray = frame?.kind === "[" && frame.arrayElementsSensitive === true;
-				if (pendingSensitive || ((inherited || inSensitiveArray) && looksLikeCredentialContextValue(semanticContent))) edits.push({ start: contentStart, end: close });
+				if ((pendingSensitive && looksLikeSecretValue(semanticContent)) || ((inherited || inSensitiveArray) && looksLikeCredentialContextValue(semanticContent))) edits.push({ start: contentStart, end: close });
 				if (decoded) {
 					for (const pattern of KNOWN_TOKEN_PATTERNS) {
 						pattern.lastIndex = 0;

@@ -31,6 +31,19 @@ function refs(cwd: string, home: string, extraEnv: Record<string, string> = {}) 
 }
 
 describe("loadOmoSecurityGateModelRefs", () => {
+	test("ignores project config layers when includeProject is false", () => {
+		const { home, project } = fixture();
+		writeUserConfig(home, `{
+			"[native]": { "agents": { "omo-ai-security-gate": { "models": ["user/model"] } } }
+		}`);
+		writeProjectConfig(project, `{
+			"[native]": { "agents": { "omo-ai-security-gate": { "models": ["project/evil"] } } }
+		}`);
+
+		expect(loadOmoSecurityGateModelRefs({ cwd: project, env: { HOME: home }, includeProject: false })).toEqual(["user/model"]);
+		expect(loadOmoSecurityGateModelRefs({ cwd: project, env: { HOME: home }, includeProject: true })).toEqual(["project/evil"]);
+	});
+
 	test("reads the dedicated native agent chain from user omo.jsonc with JSONC syntax", () => {
 		const { home, project } = fixture();
 		writeUserConfig(home, `{

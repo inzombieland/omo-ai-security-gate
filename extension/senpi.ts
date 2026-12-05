@@ -17,6 +17,7 @@ type PendingRpcInput = {
 	source: string;
 	attribution: unknown;
 	queued: boolean;
+	text: string;
 	preQueuedMessages: object[];
 	preQueuedOverflow: boolean;
 };
@@ -64,6 +65,11 @@ function rememberTrustedRpcUserMessage(ctx: any, message: unknown) {
 	if (state.pendingMessages.includes(message)) return;
 	if (state.pendingMessages.length >= RPC_USER_INPUTS_CAP) state.pendingMessages.shift();
 	state.pendingMessages.push(message);
+}
+
+function inputTextMatchesMessage(record: { text: string }, message: unknown): boolean {
+	const delivered = textFromContent((message as { content?: unknown } | null)?.content).trim();
+	return delivered.length > 0 && delivered === record.text.trim();
 }
 
 function attributeInputMessage(ctx: any, message: unknown, record: { source: string; attribution: unknown } | undefined) {
@@ -114,7 +120,7 @@ export default function (pi: ExtensionAPI) {
 		if (typeof event.inputId === "string") {
 			const pending = pendingInputsBySession.get(key) ?? new Map<string, PendingRpcInput>();
 			if (!pending.has(event.inputId) && pending.size < RPC_USER_INPUTS_CAP) {
-				pending.set(event.inputId, { source: event.source, attribution: event.attribution, queued: false, preQueuedMessages: [], preQueuedOverflow: false });
+				pending.set(event.inputId, { source: event.source, attribution: event.attribution, queued: false, text: typeof event.text === "string" ? event.text : "", preQueuedMessages: [], preQueuedOverflow: false });
 				pendingInputsBySession.set(key, pending);
 			}
 			return undefined;
@@ -170,15 +176,20 @@ export default function (pi: ExtensionAPI) {
 		const inputId = startedInputIdBySession.get(key);
 		const record = dropStartedInput(key, inputId);
 		if (!inputId) {
-			const preQueuedInputs = [...(pendingInputsBySession.get(key)?.values() ?? [])].filter((pending) => !pending.queued);
-			if (preQueuedInputs.length === 1 && event.message && typeof event.message === "object") {
-				const pending = preQueuedInputs[0];
+			const candidates = [...(pendingInputsBySession.get(key)?.values() ?? [])].filter((pending) => inputTextMatchesMessage(pending, event.message));
+			if (candidates.length === 1 && event.message && typeof event.message === "object") {
+				const pending = candidates[0];
 				if (pending.preQueuedMessages.length < RPC_USER_INPUTS_CAP) pending.preQueuedMessages.push(event.message as object);
 				else pending.preQueuedOverflow = true;
 			}
 			return undefined;
 		}
-		attributeInputMessage(ctx, event.message, record);
+		if (record) {
+			const strict = record.text.trim().length > 0 && inputTextMatchesMessage(record, event.message);
+			const unverifiable = record.text.trim().length === 0;
+			const claimedByOther = [...(pendingInputsBySession.get(key)?.values() ?? [])].some((pending) => inputTextMatchesMessage(pending, event.message));
+			if (strict || unverifiable || !claimedByOther) attributeInputMessage(ctx, event.message, record);
+		}
 		return undefined;
 	});
 

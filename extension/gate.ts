@@ -16,6 +16,7 @@ import {
 	serializedInputValue,
 	shouldSkipClassification,
 	CREDENTIAL_READ_STATIC_REASON,
+	SECURITY_CONFIG_WRITE_STATIC_REASON,
 	staticDeny,
 	summarizeToolForClassifier,
 	truncateMiddle,
@@ -95,7 +96,11 @@ export function registerGate(pi: GateAPI, options: GateOptions): void {
 		const override = process.env[`${options.envPrefix}_SECURITY_CLASSIFIER_MODELS`];
 		if (override !== undefined) return override.split(",");
 		if (options.envPrefix === "OMO") {
-			const configured = loadOmoSecurityGateModelRefs({ cwd: ctx.cwd });
+			// senpi exposes project trust through ctx.isProjectTrusted(); without the API or
+			// without trust the project layer must not redirect the security classifier —
+			// the same semantic pi applies to its settings.json project layer.
+			const trusted = typeof ctx.isProjectTrusted === "function" && ctx.isProjectTrusted() === true;
+			const configured = loadOmoSecurityGateModelRefs({ cwd: ctx.cwd, includeProject: trusted });
 			if (configured.length > 0) return configured;
 		} else {
 			const configured = piSettingsModelRefs();
@@ -346,7 +351,8 @@ export function registerGate(pi: GateAPI, options: GateOptions): void {
 		// deny: the documented policy scores it high-risk, and the read tool for the
 		// same file already reaches the classifier. Transmission stays a hard deny.
 		const credentialReadStatic = staticReason === CREDENTIAL_READ_STATIC_REASON;
-		if (staticReason && !credentialReadStatic) {
+		const configWriteStatic = staticReason === SECURITY_CONFIG_WRITE_STATIC_REASON;
+		if (staticReason && !credentialReadStatic && !configWriteStatic) {
 			audit({ ...auditBase, decision: "deny", source: "static", reason: staticReason });
 			notifyDeny(staticReason);
 			return { block: true, reason: staticReason };
@@ -393,6 +399,12 @@ export function registerGate(pi: GateAPI, options: GateOptions): void {
 					...verdict,
 					decision: "ask",
 					reason: `${CREDENTIAL_READ_STATIC_REASON} Требуется подтверждение пользователя.`,
+				};
+			} else if (verdict.decision === "allow" && configWriteStatic) {
+				verdict = {
+					...verdict,
+					decision: "ask",
+					reason: `${SECURITY_CONFIG_WRITE_STATIC_REASON} Требуется подтверждение пользователя.`,
 				};
 			} else if (verdict.decision === "allow" && result.redactedInput) {
 				verdict = {
@@ -484,8 +496,10 @@ export function registerGate(pi: GateAPI, options: GateOptions): void {
 		}
 
 		const serializedPreview = confirmationInputPreview(event.toolName, event.input);
-		const exactPreview = isExecutableTool(event.toolName) || event.toolName === "write" || event.toolName === "edit";
-		const preview = exactPreview ? serializedPreview : truncateMiddle(serializedPreview, 700).text;
+		const exactPreview = isExecutableTool(event.toolName) || event.toolName === "write" || event.toolName === "edit" || event.toolName === "apply_patch";
+		// Bounded in both directions: 700 chars hid payloads in the middle of apply_patch or
+		// MCP inputs, while an uncapped write preview could dump hundreds of kilobytes into the dialog.
+		const preview = truncateMiddle(serializedPreview, exactPreview ? 24000 : 4000).text;
 		const choice = await ctx.ui.select(
 			`AI security gate — требуется подтверждение\n\n${verdict.reason}\n\nИнструмент: ${event.toolName}\n${preview}\n\nРазрешить?`,
 			["Запретить", "Разрешить один раз"],

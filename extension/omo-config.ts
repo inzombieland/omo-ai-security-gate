@@ -14,6 +14,10 @@ type JsonObject = Record<string, unknown>;
 type LoaderOptions = {
 	cwd?: string;
 	env?: Record<string, string | undefined>;
+	// Project-layer config can redirect the security classifier, so the caller passes
+	// includeProject=false when the host has not trusted the session project. Only the
+	// user-level chain applies then, mirroring pi's settings trust semantics.
+	includeProject?: boolean;
 };
 
 function isPlainObject(value: unknown): value is JsonObject {
@@ -224,7 +228,7 @@ export function loadOmoSecurityGateModelRefs(options: LoaderOptions = {}): strin
 	const paths: string[] = [];
 	const userPath = userConfigPath(home);
 	if (userPath) paths.push(userPath);
-	paths.push(...projectConfigPaths(cwd, home));
+	if (options.includeProject !== false) paths.push(...projectConfigPaths(cwd, home));
 	if (paths.length === 0) return [];
 
 	let merged: JsonObject = {};

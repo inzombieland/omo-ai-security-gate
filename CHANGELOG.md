@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+### Security
+
+- Nested command substitutions are now analyzed once per unique text instead of once per check per nesting level; crafted inputs like 24 levels of `$(…echo .ssh…)` previously re-parsed exponentially (over a minute for 130 characters) and froze the synchronous `tool_call` handler.
+- CRLF line endings no longer smuggle trailing commands past the static shell analysis: `\r` is treated as an ordinary word character, matching real bash/zsh/sh behavior where `EOF\r` does not terminate a heredoc.
+- Writes to the security gate's own configuration, code, and audit log (`omo.jsonc`/`omo.json` in config directories, `.pi/**/settings.json`, `security-classifier.log`, the installed extension directory) are now statically detected in shell commands — including redirection, `tee`, `cp`/`mv` destinations, and `sed --in-place` — and force user confirmation even when the classifier allows them.
+- Shell commands touching host credential files (`~/.omo/agent/auth.json`, `~/.pi/agent/auth.json`, `~/.docker/config.json`, `~/.npmrc`, `~/.pgpass`, `~/.config/gh/hosts.yml`, `.env` files) are now treated as credential access, matching the read tool's sensitivity classification; piping them to network tools is a hard deny.
+- Credential exfiltration through glued curl options (`curl -T/path`, `-d@file`), parameter expansions (`${K:-x}`, `${K%%x}`), tainted-path redirections (`nc host < /tmp/copy`), `echo`/`printf` of tainted variables into network pipes, and shell interpreter indirection (`cat key | sh -c 'nc …'`) is now hard-denied instead of passing silently or degrading to a confirmation prompt.
+- RPC user-input attribution now correlates `message_start` events captured before `queued`/`started` dispositions and verifies message text against the raw input event, so a racing agent message can no longer be attributed as user authorization; ambiguous pre-queued messages fail closed.
+
+### Fixed
+
+- Project `omo.jsonc`/`omo.json` classifier model configuration is now only applied for trusted projects in senpi (via `ctx.isProjectTrusted()`), so an untrusted repository can no longer redirect the security classifier to a weaker model by committing a config file.
+- JSON output redaction no longer corrupts ordinary data under sensitive-looking keys: direct string values under `token`/`password`/`secret`/`key` are only redacted when they actually look like secrets, so `package.json` dependency versions, locale labels, tokenizer configs, and API validation messages now reach the model unchanged.
+- The confirmation dialog now shows up to 24000 characters of exact tool input (previously 700), so `apply_patch`, MCP tool calls, and mid-payload commands are visible before approval.
+- False hard-denies: `cd -` now swaps in the previous directory instead of being treated as `cd ~`; scoped `find … -delete` with `-name`/`-iname`/`-maxdepth` is no longer treated as catastrophic deletion; credential fixtures under `testdata`/`fixtures` directories are not treated as live credentials; `sudo`/`su --help`/`--version` are recognized as informational.
+- Generic `sk-<token>` keys (the format used by host `auth.json` files) are now redacted from tool output.
+- The senpi `monitor` tool is now recognized as command-executing, so its commands go through the same static analysis and classification as `bash`.
+
+## 0.4.0 — 2026-12-05
+
 ### Added
 
 - Pi classifier model chains can now be configured through the `securityGateModels` key in pi's `settings.json` (array or comma-separated string), merged by pi across the global and trusted project layers. `PI_SECURITY_CLASSIFIER_MODELS` remains the highest-priority override.
