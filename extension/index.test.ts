@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { execSync } from "node:child_process";
-import { chmodSync, closeSync, mkdtempSync, openSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -84,6 +84,24 @@ async function eventually(check: () => boolean): Promise<boolean> {
 		await new Promise((resolve) => setTimeout(resolve, 15));
 	}
 	return false;
+}
+
+function writeOmoConfig(directory: string, content: string) {
+	mkdirSync(join(directory, ".omo"), { recursive: true });
+	writeFileSync(join(directory, ".omo", "omo.jsonc"), content);
+}
+
+function withTempHome(run: (home: string, project: string) => Promise<void>): Promise<void> {
+	const root = mkdtempSync(join(tmpdir(), "omo-gate-config-"));
+	const home = join(root, "home");
+	const project = join(home, "project");
+	mkdirSync(project, { recursive: true });
+	const originalHome = process.env.HOME;
+	process.env.HOME = home;
+	return run(home, project).finally(() => {
+		if (originalHome === undefined) delete process.env.HOME;
+		else process.env.HOME = originalHome;
+	});
 }
 
 describe("ai security gate extension", () => {
@@ -1068,6 +1086,149 @@ describe("ai security gate extension", () => {
 		} finally {
 			delete process.env.OMO_SECURITY_CLASSIFIER_MODELS;
 		}
+	});
+
+	test("uses the dedicated omo.jsonc classifier chain in senpi mode", async () => {
+		await withTempHome(async (home, project) => {
+			writeOmoConfig(home, `{
+				"[native]": { "agents": { "omo-ai-security-gate": { "models": ["test/config-one", "test/config-two"] } } }
+			}`);
+			const originalModels = process.env.OMO_SECURITY_CLASSIFIER_MODELS;
+			delete process.env.OMO_SECURITY_CLASSIFIER_MODELS;
+			try {
+				const { toolCall } = loadExtension();
+				const calls: string[] = [];
+				const ctx = {
+					cwd: project,
+					hasUI: false,
+					signal: undefined,
+					sessionManager: { getBranch: () => [] },
+					modelRegistry: {
+						find: (provider: string, id: string) => ({ provider, id }),
+						hasConfiguredAuth: () => true,
+						complete: async (model: { provider: string; id: string }) => {
+							calls.push(`${model.provider}/${model.id}`);
+							if (model.id === "config-one") throw new Error("provider overloaded");
+							return { stopReason: "stop", content: [{ type: "text", text: '{"risk":"low","authorization":"high","reason":""}' }] };
+						},
+					},
+					model: { provider: "test", id: "main" },
+					ui: {},
+				} as never;
+				expect(await toolCall({ toolName: "bash", input: { command: "npm test" } }, ctx)).toBeUndefined();
+				expect(calls).toEqual(["test/config-one", "test/config-two"]);
+			} finally {
+				if (originalModels === undefined) delete process.env.OMO_SECURITY_CLASSIFIER_MODELS;
+				else process.env.OMO_SECURITY_CLASSIFIER_MODELS = originalModels;
+			}
+		});
+	});
+
+	test("env classifier model override wins over omo.jsonc", async () => {
+		await withTempHome(async (home, project) => {
+			writeOmoConfig(home, `{
+				"[native]": { "agents": { "omo-ai-security-gate": { "models": ["test/config-model"] } } }
+			}`);
+			const originalModels = process.env.OMO_SECURITY_CLASSIFIER_MODELS;
+			process.env.OMO_SECURITY_CLASSIFIER_MODELS = "test/env-model";
+			try {
+				const { toolCall } = loadExtension();
+				const calls: string[] = [];
+				const ctx = {
+					cwd: project,
+					hasUI: false,
+					signal: undefined,
+					sessionManager: { getBranch: () => [] },
+					modelRegistry: {
+						find: (provider: string, id: string) => ({ provider, id }),
+						hasConfiguredAuth: () => true,
+						complete: async (model: { provider: string; id: string }) => {
+							calls.push(`${model.provider}/${model.id}`);
+							return { stopReason: "stop", content: [{ type: "text", text: '{"risk":"low","authorization":"high","reason":""}' }] };
+						},
+					},
+					model: { provider: "test", id: "main" },
+					ui: {},
+				} as never;
+				expect(await toolCall({ toolName: "bash", input: { command: "npm test" } }, ctx)).toBeUndefined();
+				expect(calls).toEqual(["test/env-model"]);
+			} finally {
+				if (originalModels === undefined) delete process.env.OMO_SECURITY_CLASSIFIER_MODELS;
+				else process.env.OMO_SECURITY_CLASSIFIER_MODELS = originalModels;
+			}
+		});
+	});
+
+	test("uses built-in classifier defaults when no dedicated omo.jsonc entry exists", async () => {
+		await withTempHome(async (_home, project) => {
+			const originalModels = process.env.OMO_SECURITY_CLASSIFIER_MODELS;
+			delete process.env.OMO_SECURITY_CLASSIFIER_MODELS;
+			try {
+				const { toolCall } = loadExtension();
+				const calls: string[] = [];
+				const ctx = {
+					cwd: project,
+					hasUI: false,
+					signal: undefined,
+					sessionManager: { getBranch: () => [] },
+					modelRegistry: {
+						find: (provider: string, id: string) => ({ provider, id }),
+						hasConfiguredAuth: () => true,
+						complete: async (model: { provider: string; id: string }) => {
+							calls.push(`${model.provider}/${model.id}`);
+							return { stopReason: "stop", content: [{ type: "text", text: '{"risk":"low","authorization":"high","reason":""}' }] };
+						},
+					},
+					model: { provider: "test", id: "main" },
+					ui: {},
+				} as never;
+				expect(await toolCall({ toolName: "bash", input: { command: "npm test" } }, ctx)).toBeUndefined();
+				expect(calls).toEqual(["aiprovider/codex-auto-review"]);
+			} finally {
+				if (originalModels === undefined) delete process.env.OMO_SECURITY_CLASSIFIER_MODELS;
+				else process.env.OMO_SECURITY_CLASSIFIER_MODELS = originalModels;
+			}
+		});
+	});
+
+	test("resolves bare model ids from omo.jsonc through authenticated registry entries", async () => {
+		await withTempHome(async (home, project) => {
+			writeOmoConfig(home, `{
+				"[native]": { "agents": { "omo-ai-security-gate": { "models": ["bare-classifier"] } } }
+			}`);
+			const originalModels = process.env.OMO_SECURITY_CLASSIFIER_MODELS;
+			delete process.env.OMO_SECURITY_CLASSIFIER_MODELS;
+			try {
+				const { toolCall } = loadExtension();
+				const calls: string[] = [];
+				const available = [
+					{ provider: "test", id: "other" },
+					{ provider: "test", id: "bare-classifier" },
+				];
+				const ctx = {
+					cwd: project,
+					hasUI: false,
+					signal: undefined,
+					sessionManager: { getBranch: () => [] },
+					modelRegistry: {
+						find: () => undefined,
+						getAll: () => available,
+						hasConfiguredAuth: (model: { provider: string; id: string }) => model.id === "bare-classifier",
+						complete: async (model: { provider: string; id: string }) => {
+							calls.push(`${model.provider}/${model.id}`);
+							return { stopReason: "stop", content: [{ type: "text", text: '{"risk":"low","authorization":"high","reason":""}' }] };
+						},
+					},
+					model: { provider: "test", id: "main" },
+					ui: {},
+				} as never;
+				expect(await toolCall({ toolName: "bash", input: { command: "npm test" } }, ctx)).toBeUndefined();
+				expect(calls).toEqual(["test/bare-classifier"]);
+			} finally {
+				if (originalModels === undefined) delete process.env.OMO_SECURITY_CLASSIFIER_MODELS;
+				else process.env.OMO_SECURITY_CLASSIFIER_MODELS = originalModels;
+			}
+		});
 	});
 
 	test("treats a length-stopped classifier response as an error and fails closed", async () => {

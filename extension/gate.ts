@@ -22,6 +22,7 @@ import {
 	type ClassifierVerdict,
 	type UserEvidenceEntry,
 } from "./core.ts";
+import { loadOmoSecurityGateModelRefs } from "./omo-config.ts";
 
 export interface GateAPI {
 	on(event: "tool_call" | "tool_result", handler: (event: any, ctx: any) => any): unknown;
@@ -75,17 +76,31 @@ export function registerGate(pi: GateAPI, options: GateOptions): void {
 		}
 	}
 
+	function configuredModelRefs(ctx: any): string[] {
+		const override = process.env[`${options.envPrefix}_SECURITY_CLASSIFIER_MODELS`];
+		if (override !== undefined) return override.split(",");
+		if (options.envPrefix === "OMO") {
+			const configured = loadOmoSecurityGateModelRefs({ cwd: ctx.cwd });
+			if (configured.length > 0) return configured;
+		}
+		return DEFAULT_MODEL_REFS.split(",");
+	}
+
+	function findModel(registry: any, ref: string): any {
+		const slash = ref.indexOf("/");
+		if (slash > 0) return registry.find(ref.slice(0, slash), ref.slice(slash + 1));
+		if (!ref || typeof registry.getAll !== "function") return undefined;
+		return registry.getAll().find((candidate: any) => candidate?.id === ref && registry.hasConfiguredAuth(candidate));
+	}
+
 	// ctx is `any` because the host extension context is loosely typed: the runtime
 	// passes a host object whose exact shape depends on the harness version.
 	function resolveModels(ctx: any): any[] {
 		const registry = ctx.modelRegistry;
-		const refs = (process.env[`${options.envPrefix}_SECURITY_CLASSIFIER_MODELS`] ?? DEFAULT_MODEL_REFS).split(",");
 		const models: any[] = [];
-		for (const rawRef of refs) {
+		for (const rawRef of configuredModelRefs(ctx)) {
 			const ref = rawRef.trim();
-			const slash = ref.indexOf("/");
-			if (slash <= 0) continue;
-			const model = registry.find(ref.slice(0, slash), ref.slice(slash + 1));
+			const model = findModel(registry, ref);
 			if (model && registry.hasConfiguredAuth(model) && !models.includes(model)) models.push(model);
 		}
 		if (ctx.model && registry.hasConfiguredAuth(ctx.model) && !models.includes(ctx.model)) models.push(ctx.model);

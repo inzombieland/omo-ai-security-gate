@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- OmO/senpi classifier model chains can now be configured through the dedicated `agents.omo-ai-security-gate` entry in `omo.jsonc`/`omo.json`, including user/project layering, profiles, catalog aliases, object entries, and bare model ids. `OMO_SECURITY_CLASSIFIER_MODELS` remains the highest-priority override; Pi behavior is unchanged.
+
 ## 0.1.0 — 2026-12-05
 
 Initial project release.

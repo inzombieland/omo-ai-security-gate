@@ -24,7 +24,7 @@ Security-sensitive changes need a regression test, especially changes to static 
 ## Pull requests
 
 - Keep one problem or feature per pull request.
-- Update `README.md` and `README.ru.md` together when user-facing behavior, installation, or configuration changes.
+- Update `README.md` and `README.en.md` together when user-facing behavior, installation, or configuration changes.
 - Do not commit real credentials, private keys, audit logs, or sensitive user data.
 - Do not weaken fail-closed behavior to make tests or installation easier.
 - For classifier prompt or evidence-format changes, run the live-model eval described in the README when a suitable endpoint is available.

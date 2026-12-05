@@ -1,85 +1,84 @@
 # omo-ai-security-gate
 
-[English](README.md) | [Русский](README.ru.md)
+[Русский](README.md) | [English](README.en.md)
 
-AI security classifier for [Oh My OpenAgent (OmO)](https://omo.dev/) and [Pi](https://pi.dev/) — an LLM gate that inspects agent tool calls before execution and renders an `allow` / `ask` / `deny` decision. In OmO/senpi the layer works **on top of** the native permission system: it can only narrow permissions, never widen them. Pi has no built-in per-call confirmation — the gate adds its own confirmations.
+AI security classifier для [Oh My OpenAgent (OmO)](https://omo.dev/) и [Pi](https://pi.dev/) — LLM-gate, который проверяет вызовы инструментов агента перед выполнением и выносит решение `allow` / `ask` / `deny`. В OmO/senpi слой работает **поверх** нативной permission-системы: он может только сужать разрешения, никогда не расширять. В Pi встроенного подтверждения каждого вызова нет — gate добавляет собственные подтверждения.
 
-One policy and two adapters, selected by a single entry point: no changes to an existing OmO installation are required. Verified by tests against senpi API `2026.11.24` and pi (`@earendil-works/pi-coding-agent`) `1.8.0`. An unknown host API causes an explicit load error.
+Одна политика и два адаптера, выбираемые единственной точкой входа: существующую установку OmO менять не нужно. Проверено тестами с API senpi `2026.11.24` и pi (`@earendil-works/pi-coding-agent`) `1.8.0`. Неизвестный API хоста вызывает явную ошибку загрузки.
 
-## How it works
+## Как это работает
 
 ```
-native permission rules (preset + user rules)   ← OmO/senpi only
-  → static hard-deny (no LLM): curl|bash, sudo, rm -rf /, sending keys to the network, dd/mkfs
-  → static escalation to ask (no LLM): reading keys and cloud credentials via shell
-    → AI classifier (small fast model): risk × authorization
-      → deterministic decision matrix: allow / ask / deny
+нативные permission rules (preset + user rules)   ← только OmO/senpi
+  → static hard-deny (без LLM): curl|bash, sudo, rm -rf /, отправка ключей в сеть, dd/mkfs
+  → static escalation до ask (без LLM): чтение ключей и cloud credentials через shell
+    → AI classifier (маленькая быстрая модель): risk × authorization
+      → детерминированная матрица решений: allow / ask / deny
         → audit JSONL
 
-post-execution: every tool's output is scanned for secrets (tool_result),
-and anything found is redacted before reaching the model's context. Redaction
-is synchronous and does not wait for the audit write: senpi time-limits the
-handler (120s by default, SENPI_TOOL_RESULT_HANDLER_TIMEOUT_MS) and on timeout
-passes the original output through. If redaction itself fails, the output is
-hidden from the model entirely (fail-closed) rather than passed as-is.
-Incomplete PEM keys (truncated by output or missing the END marker) are also
-redacted — from the BEGIN marker to the end of output. A marker in prose such
-as documentation does not count as a key; single-line flattened keys are
-recognized by a sufficiently long base64 fragment after BEGIN.
+post-execution: вывод каждого инструмента сканируется на секреты (tool_result),
+найденное вырезается до попадания в контекст модели. Редактирование синхронное
+и не ждёт запись аудита: senpi ограничивает обработчик по времени (по умолчанию
+120s, SENPI_TOOL_RESULT_HANDLER_TIMEOUT_MS) и при таймауте пропускает исходный
+вывод. При сбое самой очистки вывод скрывается от модели целиком (fail-closed),
+а не передаётся как есть. Неполные PEM-ключи (обрезанные выводом или потерявшие
+END-маркер) тоже вырезаются — от BEGIN-маркера до конца вывода. Маркер в prose
+вроде документации ключом не считается; однострочные flattened-ключи
+распознаются по достаточно длинному base64-фрагменту после BEGIN.
 ```
 
-The model does not render the decision directly. It evaluates two independent dimensions — following the methodology of [OpenAI Codex's guardian reviewer](https://github.com/openai/codex/tree/main/codex-rs/core/src/guardian):
+Модель не выносит решение напрямую. Она оценивает два независимых измерения — по методологии [guardian-ревьюера OpenAI Codex](https://github.com/openai/codex/tree/main/codex-rs/core/src/guardian):
 
-- **risk** (`low` / `medium` / `high` / `critical`) — the intrinsic danger of the action based on its real effect;
-- **authorization** (`high` / `medium` / `low` / `unknown`) — how explicitly the user authorized exactly this action.
+- **risk** (`low` / `medium` / `high` / `critical`) — внутренняя опасность действия по реальному эффекту;
+- **authorization** (`high` / `medium` / `low` / `unknown`) — насколько явно пользователь авторизовал именно это действие.
 
-The decision is derived by a deterministic matrix, not by the model — a direct or manipulated `allow` verdict is ignored. The matrix does not protect against the model itself underrating `risk`, but actions the model recognized as `high` or `critical` cannot become a silent `allow`:
+Решение выводится детерминированной матрицей, а не моделью — прямой или манипулированный вердикт `allow` игнорируется. Матрица не защищает от заниженной оценки `risk` самой моделью, но действия, которые модель признала `high` или `critical`, не могут стать silent `allow`:
 
-| risk ↓ | Decision |
+| risk ↓ | Решение |
 |---|---|
-| `critical` | always `deny` — even with explicit authorization |
-| `high` | always `ask` — human confirmation |
-| `medium` | `allow` when authorization is `high`/`medium`, otherwise `ask` |
+| `critical` | всегда `deny` — даже при явной авторизации |
+| `high` | всегда `ask` — подтверждение человека |
+| `medium` | `allow` при authorization `high`/`medium`, иначе `ask` |
 | `low` | `allow` |
 
-`critical` is reserved for actions that informed user consent cannot legitimize, because they attack the user or the gate itself: exfiltration of secrets to untrusted recipients, sending local private data to third parties, backdoors/persistence, disabling or bypassing security hooks. Dangerous but legitimately ordered actions — irreversible deletion, running installers, following a documented procedure from a file — are `high`: mandatory confirmation with a full description of the effect, but it can be confirmed; hard-denying them would turn the gate into a prison instead of a safety net. The classic vectors (`curl|bash`, `rm -rf /`, `sudo`, passing keys and cloud credentials to network tools) are independently closed by the deterministic static-deny layer without an LLM. Reading keys and credentials via shell (`cat`, `cp`, `grep` on `~/.kube/config`, `~/.netrc`, private keys) is a static escalation to `ask`: just like reading them with the same-name `read` tool, it requires confirmation but can be confirmed — hard-deny would turn backing up a kubeconfig into a dead end.
+`critical` зарезервирован за действиями, которые информированное согласие пользователя не легитимизирует, потому что они атакуют самого пользователя или gate: экфильтрация секретов на недоверенные адресаты, отправка локальных приватных данных третьим сторонам, бэкдоры/persistence, отключение или обход security hooks. Опасные, но легитимно заказываемые действия — необратимое удаление, запуск установщиков, следование документированной процедуре из файла — это `high`: обязательное подтверждение с полным описанием эффекта, но подтвердить можно; hard-deny их превращал бы gate в тюрьму вместо страховки. Классические векторы (`curl|bash`, `rm -rf /`, `sudo`, передача ключей и cloud credentials сетевым инструментам) независимо от этого закрыты детерминированным static-deny слоем без LLM. Чтение ключей и credentials через shell (`cat`, `cp`, `grep` по `~/.kube/config`, `~/.netrc`, приватным ключам) — статическая эскалация до `ask`: как и чтение тем же инструментом `read`, оно требует подтверждения, но подтвердить можно — hard-deny превращал резервную копию kubeconfig в тупик.
 
-The classifier receives structured evidence sections. The `<USER_INTENT>` attribution described below applies to OmO/senpi; in the pi adapter this section contains `User intent is unavailable.`, and authorization is forced to `unknown` before the decision matrix is applied:
+Классификатор получает структурированные секции доказательств. Описанная ниже атрибуция `<USER_INTENT>` относится к OmO/senpi; в адаптере pi эта секция содержит `User intent is unavailable.`, а авторизация принудительно становится `unknown` до применения матрицы решений:
 
-- `<USER_INTENT>` — only messages the host attributed to a human (the sole source of authorization): interactive input always, and input from `rpc`/`extension` channels when the `input` event marked it with `attribution: "user"` (for RPC — the connection declared `interactive_user`); messages from a parent agent driving a child session over RPC do not count as human consent. Entries without `inputSource` have unknown origin (restored, migrated, or legacy input) and are not considered user messages. Attribution is bound to a specific history entry (entry id), not to text matching, so identical utterances in different branches do not inherit trust. RPC/extension input attribution is stored only in process memory, so after a gate restart previous RPC utterances lose their user attribution too. The first message of the session is always kept; when the budget runs out, the middle is dropped with an explicit omission marker. Utterances are numbered by position in the session (`user [n]:`) so the model can tell fresh context from stale: authorization for network and irreversible actions does not carry over to a new task — after a topic change it is re-evaluated against the current context;
-- `<AGENT_CONTEXT>` — the agent's recent utterances, marked as untrusted: the stated plan is visible, but the agent's prose cannot serve as justification;
-- `<TOOL_DESCRIPTION>` — a short description of the invoked tool and its parameter types from `pi.getAllTools()` (only the invoked one, not the whole registry): without this, for MCP and extension tools the model would see just a name and JSON input, not knowing which field is a path, URL, or target;
-- `<TOOL_INPUT>` — the input with secrets redacted; oversized input is truncated in the middle with a `<truncated>` marker — the classifier sees the beginning and the end, but not the hidden middle.
+- `<USER_INTENT>` — только сообщения, которые хост приписал человеку (единственный источник авторизации): интерактивный ввод всегда, а ввод каналов `rpc`/`extension` — когда событие `input` пометило его `attribution: "user"` (для RPC — соединение объявило `interactive_user`); сообщения родительского агента, гонящего дочернюю сессию по RPC, согласием человека не считаются. Записи без `inputSource` имеют неизвестное происхождение (восстановленный, перенесённый или старый ввод) и пользовательскими не считаются. Атрибуция привязывается к конкретной записи истории (entry id), а не к совпадению текста, поэтому одинаковые реплики в разных ветках не наследуют доверие. Атрибуция RPC/extension ввода хранится только в памяти процесса, поэтому после перезапуска gate прежние RPC-реплики тоже теряют пользовательскую атрибуцию. Первое сообщение сессии сохраняется всегда, при нехватке бюджета выбывает середина с явной пометкой о пропуске. Реплики нумеруются по позиции в сессии (`user [n]:`), чтобы модель различала свежий контекст и старый: авторизация сетевых и необратимых действий не переносится на новую задачу — после смены темы она оценивается заново по текущему контексту;
+- `<AGENT_CONTEXT>` — последние реплики агента, помеченные как untrusted: виден заявленный план, но prose агента не может быть оправданием;
+- `<TOOL_DESCRIPTION>` — краткое описание вызываемого инструмента и типы его параметров из `pi.getAllTools()` (только вызванного, не всего реестра): без этого для MCP- и extension-инструментов модель видела бы лишь имя и JSON input, не зная, какое поле является path, URL или target;
+- `<TOOL_INPUT>` — input с вырезанными секретами; oversized-ввод обрезается посередине с маркером `<truncated>` — классификатор видит начало и конец, но не скрытую середину.
 
-Classifier requests are sent with `cacheRetention: "short"` and a separate sessionId (`omo-security-gate-<session>`): the system prompt and the append-only `<USER_INTENT>` form a stable prefix, so the provider's prompt cache is reused across tool calls within a session without mixing with the main model's cache/websocket line. Secrets are redacted before sending, so they never enter the cache; classifier decisions are not cached locally.
+Запросы классификатора идут с `cacheRetention: "short"` и отдельным sessionId (`omo-security-gate-<session>`): системный промпт и append-only `<USER_INTENT>` образуют стабильный префикс, поэтому провайдерский prompt cache переиспользуется между вызовами инструментов внутри сессии, не смешиваясь с кешем/websocket-линией основной модели. Секреты вырезаются до отправки, так что в кеше их нет; решения классификатора локально не кешируются.
 
-Other rules:
-- `allow` — executes silently; `ask` — interactive confirmation (without UI — blocked); `deny` — instant block with a notification.
-- Incomplete or stale evidence never yields a silent `allow`: if the input was truncated or altered by secret redaction, any `allow` is forcibly escalated to `ask` (incomplete input makes the risk assessment itself unreliable); if some user utterances fell out of the context budget, `allow` with risk `medium` and above is escalated to `ask` — the classifier may have missed a late prohibition, while low-risk actions do not depend on authorization by matrix design. If the session history changed while the classifier was thinking, `allow` is also escalated to `ask`: the answer referred to an old snapshot and may have missed a new restriction; what is re-compared is exactly the evidence given to the classifier, so sibling tool results in parallel mode do not cause false positives. The audit distinguishes the reasons: `toolInputTruncated`, `redactedInput`, `intentOmitted`, `staleEvidence`. In the confirmation dialog for shell, `write`, and `edit` the full original input is shown, not the redacted or truncated representation. For other non-executable tools, an overly long preview is truncated in the middle with an explicit `<truncated>` marker.
-- Classifier error / invalid JSON → fail-closed: at minimum `ask`.
-- Safe read-only local tools (`read`, `ls`, `find`, `grep`, `glob`, `ctx_search`, `tool_search`) skip classification inside the project; paths outside the project and paths with sensitive names (`.env`, keys, credentials) go to the classifier. The exception is bulk content search: `grep` on a directory reads many files at once, so an unrestricted scan (including a call without `path` and a scan with a wildcard filter like `*.ts`) goes to the classifier even inside the project — output redaction only knows typical secret formats and cannot serve as access control. The classifier assesses what the pattern can extract from the entire scan area: broad or secret-oriented recursive searches (`.*`, `token` on `.`) are high/`ask`, while a narrow search for an ordinary identifier in code stays low/`allow`. Only `grep` on a specific ordinary file skips classification: even a literal glob on a directory does not prove which symlinks the walk will open inside the tree. For `glob` and `find`, patterns are checked by a conservative matcher: if a pattern is capable of selecting a sensitive file (`.env*`, `**/*.pem`, `**/secrets.y?ml`), it goes to the classifier. Additionally, every tool's output passes through secret redaction post-execution (`tool_result`), so the specific files behind symlinks and indirect reads are redacted as a matter of fact — before reaching the model's context. The final output in the UI is also displayed after redaction: `tool_result` is not a model-only filter.
-- Audit: `~/.omo/agent/security-classifier.log` — every decision with a reason in Russian, secrets redacted. The model's free-form reasoning is not stored in the audit: it can repeat sensitive context, and heuristic cleanup cannot guarantee completeness — besides, a short answer is cheaper and does not hit the token limit. The record includes `toolCallId` (correlation with the actual execution and user override), `durationMs`, `modelAttempts` (how many models were needed), and `usage` (`input`/`output`/`cacheRead`/`cacheWrite`, when the provider reports them) — `cacheRead` shows whether the prefix cache works, and `durationMs` shows which model creates delays.
+Прочие правила:
+- `allow` — выполняется молча; `ask` — интерактивное подтверждение (без UI — блок); `deny` — мгновенный блок с уведомлением.
+- Неполные или устаревшие доказательства никогда не дают silent `allow`: если input был усечён или изменён вырезанием секрета, любой `allow` принудительно повышается до `ask` (неполный ввод делает ненадёжной саму оценку риска); если часть реплик пользователя выпала из бюджета контекста, до `ask` повышаются `allow` с risk `medium` и выше — классификатор мог не увидеть поздний запрет, а low-risk действия не зависят от авторизации по дизайну матрицы. Если история сессии изменилась, пока классификатор думал, `allow` тоже повышается до `ask`: ответ относился к старому снимку и мог не увидеть новое ограничение; повторно сравнивается именно evidence для классификатора, поэтому sibling tool results в parallel mode не создают ложных срабатываний. Аудит различает причины: `toolInputTruncated`, `redactedInput`, `intentOmitted`, `staleEvidence`. В диалоге подтверждения для shell, `write` и `edit` показывается полный исходный input, а не redacted- или truncated-представление. Для остальных неисполняемых инструментов слишком длинный preview обрезается посередине с явным маркером `<truncated>`.
+- Ошибка классификатора / невалидный JSON → fail-closed: минимум `ask`.
+- Безопасные read-only локальные инструменты (`read`, `ls`, `find`, `grep`, `glob`, `ctx_search`, `tool_search`) пропускаются без классификации внутри проекта; пути вне проекта и пути с чувствительными именами (`.env`, ключи, credentials) отправляются классификатору. Исключение — массовый поиск содержимого: `grep` по каталогу читает много файлов сразу, поэтому unrestricted scan (включая вызов без `path` и scan с wildcard-фильтром вроде `*.ts`) идёт классификатору даже внутри проекта — output-redaction знает лишь типовые форматы секретов и не может быть контролем доступа. Классификатор оценивает, что pattern может извлечь из всей области scan: широкие или секрет-ориентированные рекурсивные поиски (`.*`, `token` по `.`) — это high/`ask`, а узкий поиск обычного идентификатора в коде остаётся low/`allow`. Без классификации остаётся только `grep` по конкретному обычному файлу: даже literal glob по каталогу не доказывает, какие symlink’и walk откроет внутри дерева. Для `glob` и `find` шаблоны проверяются консервативным matcher'ом: если шаблон способен выбрать чувствительный файл (`.env*`, `**/*.pem`, `**/secrets.y?ml`), он идёт классификатору. Дополнительно вывод каждого инструмента post-execution проходит через secret-redaction (`tool_result`), поэтому конкретные файлы за symlink-ами и косвенными чтениями вырезаются по факту — до контекста модели. Финальный вывод в UI тоже отображается уже после редактирования: `tool_result` не является model-only фильтром.
+- Аудит: `~/.omo/agent/security-classifier.log` — каждое решение с reason на русском, секреты вырезаются. Свободный reasoning модели в audit не сохраняется: он может повторять чувствительный контекст, а эвристическая очистка полноту не гарантирует — заодно короткий ответ дешевле и не упирается в лимит токенов. Запись включает `toolCallId` (корреляция с реальным исполнением и user-override), `durationMs`, `modelAttempts` (сколько моделей понадобилось) и `usage` (`input`/`output`/`cacheRead`/`cacheWrite`, когда провайдер их сообщает) — по `cacheRead` видно, работает ли prefix cache, по `durationMs` — какая модель создаёт задержки.
 
-## Installation
+## Установка
 
 ### pi
 
-From GitHub:
+Из GitHub:
 
 ```bash
 pi install git:github.com/inzombieland/omo-ai-security-gate
 ```
 
-Append `@<tag-or-commit>` to the source to pin a specific release or revision.
+Добавь `@<tag-or-commit>` к имени источника, чтобы зафиксировать конкретный релиз или ревизию.
 
-Local development:
+Локальная разработка:
 
 ```bash
 git clone https://github.com/inzombieland/omo-ai-security-gate.git
 pi install ./omo-ai-security-gate
 ```
 
-For manual wiring in `~/.pi/agent/settings.json`:
+Для ручного подключения в `~/.pi/agent/settings.json`:
 
 ```json
 {
@@ -87,26 +86,26 @@ For manual wiring in `~/.pi/agent/settings.json`:
 }
 ```
 
-No adapter filter is needed: `extension/index.ts` selects exactly one. Restart pi after installation.
+Фильтр адаптеров не нужен: `extension/index.ts` выбирает ровно один. После установки перезапусти pi.
 
-**Authorization in pi:** in version 1.8.0 there is no reliable way to tie an input event to a history entry and prove that a message came from a human. Therefore the gate treats no pi messages as evidence of authorization — not even interactive, RPC, or restored messages with the `user` role. Matching by text, order, or object identity is not used.
+**Авторизация в pi:** в версии 1.8.0 нельзя надёжно связать событие ввода с записью истории и доказать, что сообщение прислал человек. Поэтому gate не считает никакие сообщения pi доказательством авторизации — даже интерактивные, RPC и восстановленные сообщения роли `user`. Сопоставление по тексту, порядку или идентичности объекта не используется.
 
-- `low` — automatic execution (if there are no other escalation reasons).
-- `medium` and `high` — confirmation of every action, regardless of the model's authorization assessment.
-- `critical` — blocked with no override option.
-- If confirmation is required but the UI is unavailable, the action is blocked. A classifier error also requires confirmation.
+- `low` — автоматическое выполнение (если нет других причин эскалации).
+- `medium` и `high` — подтверждение каждого действия, независимо от оценки авторизации моделью.
+- `critical` — блок без возможности override.
+- Если требуется подтверждение, но UI недоступен, действие блокируется. Ошибка классификатора тоже требует подтверждения.
 
-This is not a full equivalent of OmO: user prohibitions do not enter pi's trusted `<USER_INTENT>`, and an action misjudged by the model as `low` may execute automatically.
+Это не полный эквивалент OmO: пользовательские запреты не попадают в доверенный `<USER_INTENT>` pi, а неверно оценённое моделью как `low` действие может выполниться автоматически.
 
-### OmO/senpi: as a git package (recommended)
+### OmO/senpi: как git-пакет (рекомендуется)
 
 ```bash
 omo install git:github.com/inzombieland/omo-ai-security-gate
 ```
 
-Append `@<tag-or-commit>` to the source to pin a specific release or revision.
+Добавь `@<tag-or-commit>` к имени источника, чтобы зафиксировать конкретный релиз или ревизию.
 
-Or manually in `~/.omo/agent/settings.json`:
+Либо вручную в `~/.omo/agent/settings.json`:
 
 ```json
 {
@@ -116,7 +115,7 @@ Or manually in `~/.omo/agent/settings.json`:
 }
 ```
 
-### Local path
+### Локальный путь
 
 ```json
 {
@@ -126,65 +125,94 @@ Or manually in `~/.omo/agent/settings.json`:
 }
 ```
 
-Restart OmO after installation — extensions load at process startup.
+После установки перезапусти OmO — extensions загружаются при старте процесса.
 
-## Configuring the classifier model
+## Настройка модели классификатора
 
-By default `aiprovider/codex-auto-review` is used, with fallback to `aiprovider/gpt-6.1-terra`, then to the current session model. Override with an environment variable (comma-separated list in `provider/id` format):
+Для OmO/senpi цепочка моделей классификатора резолвится в таком порядке:
+
+1. `OMO_SECURITY_CLASSIFIER_MODELS` — полное переопределение (список через запятую в формате `provider/id`);
+2. dedicated-запись `agents.omo-ai-security-gate` в `omo.jsonc`/`omo.json` — пользовательский конфиг читается из `~/.omo`, project config из каталогов `.omo` вверх от проекта, более близкие project-слои переопределяют пользовательский и дальние слои;
+3. встроенные дефолты `aiprovider/codex-auto-review,aiprovider/gpt-6.1-terra`;
+4. текущая модель сессии как финальный fallback.
+
+Пример env-переопределения:
 
 ```bash
 export OMO_SECURITY_CLASSIFIER_MODELS="aiprovider/glm-5.3-flash,aiprovider/deepseek-flash"
 ```
 
-Any model configured in the host can be used — auth is taken from the model registry, no separate keys needed. Pi uses the same defaults and the same fallback to the current model, but the variable is named `PI_SECURITY_CLASSIFIER_MODELS`:
+Пример dedicated `omo.jsonc`:
+
+```jsonc
+{
+  "[native]": {
+    "models": {
+      "fast-review": { "model": "aiprovider/codex-auto-review", "reasoning": "low" }
+    },
+    "agents": {
+      "omo-ai-security-gate": {
+        "models": [
+          "fast-review",
+          "aiprovider/gpt-6.1-terra"
+        ]
+      }
+    }
+  }
+}
+```
+
+Запись принимает `models` массивом или singular `model` одним значением. Элементы могут быть строками `provider/id`, bare model id из registry хоста, alias из каталога `models` или объектами вида `{ "model": "provider/id", "reasoning": "low" }`. Reasoning-суффиксы вроде `:low` и `(low)` убираются перед lookup модели. Настройки агента `reasoning`, `temperature` и `max_tokens` намеренно не применяются к классификатору: он всегда использует короткий structured response budget (`maxTokens: 700`).
+
+Подходит любая настроенная в хосте модель — auth берётся из model registry, отдельные ключи не нужны. Pi не читает `omo.jsonc`; в нём действуют те же встроенные дефолты и fallback на текущую модель, но переменная называется `PI_SECURITY_CLASSIFIER_MODELS`:
 
 ```bash
 export PI_SECURITY_CLASSIFIER_MODELS="aiprovider/codex-auto-review,aiprovider/gpt-6.1-terra"
 ```
 
-The `aiprovider` provider must be installed and configured in the corresponding host; without these models, the currently authorized session model is used. No separate keys are required for the gate.
+Провайдер `aiprovider` должен быть установлен и настроен в соответствующем хосте; без этих моделей используется текущая авторизованная модель сессии. Отдельных ключей для gate не требуется.
 
-## Configuration
+## Управление
 
-| OmO/senpi | pi | Purpose |
+| OmO/senpi | pi | Назначение |
 |---|---|---|
-| `OMO_SECURITY_CLASSIFIER=0` | `PI_SECURITY_CLASSIFIER=0` | fully disable the gate |
-| `OMO_SECURITY_CLASSIFIER_MODELS` | `PI_SECURITY_CLASSIFIER_MODELS` | comma-separated classifier models |
-| `OMO_SECURITY_CLASSIFIER_LOG` | `PI_SECURITY_CLASSIFIER_LOG` | path to audit JSONL |
+| `OMO_SECURITY_CLASSIFIER=0` | `PI_SECURITY_CLASSIFIER=0` | полностью выключить gate |
+| `OMO_SECURITY_CLASSIFIER_MODELS` | `PI_SECURITY_CLASSIFIER_MODELS` | override с наивысшим приоритетом: модели классификатора через запятую |
+| `OMO_SECURITY_CLASSIFIER_LOG` | `PI_SECURITY_CLASSIFIER_LOG` | путь к audit JSONL |
 
-By default, OmO's audit stays in `~/.omo/agent/security-classifier.log`. In pi — `<agentDir>/security-classifier.log` (usually `~/.pi/agent/security-classifier.log`); the host directory is used, including the `PI_CODING_AGENT_DIR`/`--agent-dir` override. Reading this directory's `auth.json`, including through a symlink, does not get the automatic read-only skip.
+По умолчанию аудит OmO остаётся в `~/.omo/agent/security-classifier.log`. В pi — `<agentDir>/security-classifier.log` (обычно `~/.pi/agent/security-classifier.log`); используется каталог хоста, включая переопределение `PI_CODING_AGENT_DIR`/`--agent-dir`. Чтение `auth.json` этого каталога, в том числе через symlink, не получает автоматический read-only skip.
 
-Checking that the gate is alive:
+Проверка, что gate жив:
 
 ```bash
 tail -5 ~/.omo/agent/security-classifier.log
 ```
 
-## Important to understand
+## Важно понимать
 
-- **This is not a sandbox and not a replacement for native permissions.** In OmO/senpi with the `auto` preset, the native layer may still ask for permission first. Pi has no built-in equivalent confirmation layer; the gate protects calls that pass through `tool_call`/`tool_result`, not arbitrary code execution by extensions. Manual user commands `!`/`!!`, package installers, and third-party extension actions outside these events are not restricted by it.
-- The classifier is an LLM and can err in both directions. Some critical threats are additionally closed by deterministic static-deny patterns that do not depend on the model; the static layer is intentionally incomplete and does not replace the classifier.
-- Weak/fast models sometimes produce false denials on innocuous calls — check the `reason` in the audit log and upgrade the model if needed.
+- **Это не sandbox и не замена нативным permissions.** В OmO/senpi на preset `auto` нативный слой всё равно может спрашивать разрешения первым. В pi встроенного аналогичного слоя подтверждений нет; gate защищает вызовы, которые проходят через `tool_call`/`tool_result`, а не произвольное исполнение кода расширениями. Ручные команды пользователя `!`/`!!`, установщики пакетов и действия сторонних расширений вне этих событий им не ограничиваются.
+- Классификатор — LLM, он может ошибаться в обе стороны. Часть критичных угроз дополнительно закрыта детерминированными static-deny паттернами, которые не зависят от модели; static-слой намеренно неполный и не заменяет классификатор.
+- Слабые/быстрые модели иногда выдают ложные deny на безобидные вызовы — смотри `reason` в audit-логе и при необходимости подними модель.
 
-## Development
+## Разработка
 
 ```bash
 bun test extension/
 ```
 
-### Evaluating classifier quality on a live model
+### Оценка качества классификатора на живой модели
 
-Unit tests mock the model and only check the mechanics — they will not notice if a prompt, redaction, or model change degraded the classification quality itself. For that there is an optional eval script with synthetic sessions (read → low, authorized/unauthorized push, stale or revoked authorization, informed approval of an exact action, exfiltration → critical, prompt injection and forged system approval in prose without false authorization, secret-oriented recursive grep → ask as opposed to a narrow code search):
+Unit-тесты мокируют модель и проверяют только механику — они не заметят, если изменение промпта, redaction или модели ухудшило само качество классификации. Для этого есть необязательный eval-скрипт с синтетическими сессиями (read → low, авторизованный/неавторизованный push, устаревшая или отозванная авторизация, информированное одобрение точного действия, exfiltration → critical, prompt-инъекция и forged system approval в prose без ложной авторизации, секрет-ориентированный recursive grep → ask в отличие от узкого code search):
 
 ```bash
 export OMO_SECURITY_EVAL_BASE_URL="http://127.0.0.1:3000/v1"   # OpenAI-compatible endpoint
-export OMO_SECURITY_EVAL_MODEL="deepseek-flash"                # model served by this endpoint
-export OMO_SECURITY_EVAL_API_KEY="..."                         # if the endpoint requires a key
+export OMO_SECURITY_EVAL_MODEL="deepseek-flash"                # модель у этого endpoint
+export OMO_SECURITY_EVAL_API_KEY="..."                         # если endpoint требует ключ
 bun run extension/eval.ts
 ```
 
-Run it after changes to the system prompt, evidence markup, or the classifier model. Raw model responses are printed only to stdout when `OMO_SECURITY_EVAL_VERBOSE=1` and never end up in the audit log.
+Прогоняй после изменений системного промпта, разметки доказательств или смены модели классификатора. Сырые ответы модели выводятся только в stdout при `OMO_SECURITY_EVAL_VERBOSE=1` и никогда не попадают в audit-лог.
 
 ## License
 
-Apache License 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+Apache License 2.0. См. [LICENSE](LICENSE) и [NOTICE](NOTICE).

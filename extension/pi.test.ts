@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import extensionFactory from "./index.ts";
@@ -7,14 +7,14 @@ import extensionFactory from "./index.ts";
 const auditPath = join(mkdtempSync(join(tmpdir(), "pi-gate-audit-")), "audit.jsonl");
 const originalEnv = { ...process.env };
 afterEach(() => {
-	for (const name of ["PI_SECURITY_CLASSIFIER", "PI_SECURITY_CLASSIFIER_MODELS", "PI_SECURITY_CLASSIFIER_LOG", "PI_CODING_AGENT_DIR", "OMO_SECURITY_CLASSIFIER"]) {
+	for (const name of ["PI_SECURITY_CLASSIFIER", "PI_SECURITY_CLASSIFIER_MODELS", "PI_SECURITY_CLASSIFIER_LOG", "PI_CODING_AGENT_DIR", "OMO_SECURITY_CLASSIFIER", "OMO_SECURITY_CLASSIFIER_MODELS"]) {
 		if (originalEnv[name] === undefined) delete process.env[name];
 		else process.env[name] = originalEnv[name];
 	}
 });
 
 type Handler = (event: any, ctx: any) => any;
-async function loadPi(output = '{"risk":"medium","authorization":"high","reason":""}', options: { hasUI?: boolean; choice?: string; entries?: unknown[]; error?: boolean } = {}) {
+async function loadPi(output = '{"risk":"medium","authorization":"high","reason":""}', options: { hasUI?: boolean; choice?: string; entries?: unknown[]; error?: boolean; cwd?: string } = {}) {
 	process.env.PI_SECURITY_CLASSIFIER_LOG = auditPath;
 	const handlers: Record<string, Handler[]> = {};
 	const prompts: string[] = [];
@@ -27,7 +27,7 @@ async function loadPi(output = '{"risk":"medium","authorization":"high","reason"
 	} as never);
 	const model = { provider: "test", id: "classifier" };
 	const ctx = {
-		cwd: "/tmp/project",
+		cwd: options.cwd ?? "/tmp/project",
 		mode: "tui",
 		hasUI: options.hasUI ?? false,
 		signal: undefined,
@@ -162,6 +162,27 @@ describe("pi enforcement", () => {
 		const gate = await loadPi('{"risk":"low","authorization":"unknown","reason":""}');
 		expect(await gate.toolCall()).toBeUndefined();
 		expect(gate.calls).toEqual(["test/broken", "test/working"]);
+	});
+
+	test("does not read omo.jsonc model preferences in pi mode", async () => {
+		const root = mkdtempSync(join(tmpdir(), "pi-gate-omo-config-"));
+		const home = join(root, "home");
+		const project = join(home, "project");
+		mkdirSync(join(home, ".omo"), { recursive: true });
+		mkdirSync(project, { recursive: true });
+		writeFileSync(join(home, ".omo", "omo.jsonc"), `{
+			"[native]": { "agents": { "omo-ai-security-gate": { "models": ["test/configured"] } } }
+		}`);
+		const originalHome = process.env.HOME;
+		process.env.HOME = home;
+		try {
+			const gate = await loadPi('{"risk":"low","authorization":"high","reason":""}', { cwd: project });
+			expect(await gate.toolCall({ command: "npm test" })).toBeUndefined();
+			expect(gate.calls).toEqual(["test/classifier"]);
+		} finally {
+			if (originalHome === undefined) delete process.env.HOME;
+			else process.env.HOME = originalHome;
+		}
 	});
 
 	test("passes the configured pi agent directory into read protection", async () => {
