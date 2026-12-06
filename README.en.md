@@ -210,6 +210,7 @@ tail -5 ~/.omo/agent/security-classifier.log
 ## Important to understand
 
 - **This is not a sandbox and not a replacement for native permissions.** In OmO/senpi with the `auto` preset, the native layer may still ask for permission first. Pi has no built-in equivalent confirmation layer; the gate protects calls that pass through `tool_call`/`tool_result`, not arbitrary code execution by extensions. Manual user commands `!`/`!!`, package installers, and third-party extension actions outside these events are not restricted by it.
+- The protection boundaries are documented formally: [docs/security-model.md](docs/security-model.md) — threat model, per-layer contract, non-goals and the false-positive policy; [docs/residual-risk.md](docs/residual-risk.md) — the registry of accepted residual risks. Before reporting a static-analysis bypass, check the registry: the families listed there are already adjudicated and are not considered vulnerabilities.
 - The classifier is an LLM and can err in both directions. Some critical threats are additionally closed by deterministic static-deny patterns that do not depend on the model; the static layer is intentionally incomplete and does not replace the classifier.
 - Weak/fast models sometimes produce false denials on innocuous calls — check the `reason` in the audit log and upgrade the model if needed.
 

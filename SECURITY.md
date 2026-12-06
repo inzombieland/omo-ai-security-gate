@@ -21,6 +21,8 @@ If private vulnerability reporting is unavailable, open a minimal public issue a
 
 ## Scope
 
+Before reporting, check [docs/security-model.md](docs/security-model.md) and [docs/residual-risk.md](docs/residual-risk.md): the threat-model boundaries, non-goals, and adjudicated residual-risk families are decided there. A finding inside a listed residual family — or outside the documented threat model — is not a vulnerability. Conversely, the "never residual" list in the security model defines what is always in scope no matter how contrived the input.
+
 Reports are especially important for:
 
 - bypasses of the static deny layer or credential-access protections;
