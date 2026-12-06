@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,6 +6,10 @@ import { join } from "node:path";
 import { loadOmoSecurityGateModelRefs } from "./omo-config.ts";
 
 const roots: string[] = [];
+
+afterAll(() => {
+	for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
 
 function fixture() {
 	const root = mkdtempSync(join(tmpdir(), "omo-security-config-"));
@@ -233,5 +237,27 @@ describe("loadOmoSecurityGateModelRefs", () => {
 		}`);
 
 		expect(refs(project, home)).toEqual(["good/model"]);
+		expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+	});
+
+	test("constructor and prototype keys stay inert as profile and catalog entries", () => {
+		const { home, project } = fixture();
+		writeUserConfig(home, `{
+			"profiles": {
+				"constructor": {
+					"[native]": { "agents": { "omo-ai-security-gate": { "models": ["bad/constructor"] } } }
+				}
+			},
+			"[native]": {
+				"models": {
+					"prototype": { "model": "bad/prototype" }
+				},
+				"agents": {
+					"omo-ai-security-gate": { "models": ["prototype", "good/model"] }
+				}
+			}
+		}`);
+
+		expect(refs(project, home, { OMO_PROFILE: "constructor" })).toEqual(["prototype", "good/model"]);
 	});
 });

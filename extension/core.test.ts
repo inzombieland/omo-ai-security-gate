@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import {
 	buildClassifierUserMessage,
@@ -1110,6 +1111,7 @@ console.log("completed");`;
 	});
 
 	test("flags writes to security gate config, code and audit log", () => {
+		const extensionModuleFile = fileURLToPath(new URL("./core.ts", import.meta.url));
 		for (const target of [
 			"~/.omo/omo.jsonc",
 			"~/.omo/omo.json",
@@ -1117,6 +1119,7 @@ console.log("completed");`;
 			"~/.pi/agent/settings.json",
 			"/tmp/project/.pi/settings.json",
 			"~/.pi/agent/security-classifier.log",
+			extensionModuleFile,
 		]) {
 			expect(staticDeny("write", { path: target, content: "x" })?.ruleId, target).toBe("gate.config-write");
 			expect(staticDeny("edit", { file_path: target, old_string: "a", new_string: "b" })?.ruleId, target).toBe("gate.config-write");

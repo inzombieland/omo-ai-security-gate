@@ -329,14 +329,22 @@ describe("pi input attribution", () => {
 	test("duplicate texts consume inputs in FIFO order, so an rpc copy does not inherit interactive trust", async () => {
 		const entries: unknown[] = [];
 		const gate = await loadPi('{"risk":"low","authorization":"high","reason":""}', { entries });
-		deliverUserInput(gate, entries, { inputText: "zxqvfp-authorize" });
+		const interactiveMessage = { role: "user", content: [{ type: "text", text: "zxqvfp-authorize" }], timestamp: 1 };
 		const rpcMessage = { role: "user", content: [{ type: "text", text: "zxqvfp-authorize" }], timestamp: 2 };
+		gate.handlers.input?.[0]?.({ type: "input", source: "interactive", text: "zxqvfp-authorize" }, gate.ctx);
 		gate.handlers.input?.[0]?.({ type: "input", source: "rpc", text: "zxqvfp-authorize" }, gate.ctx);
+		gate.handlers.message_start?.[0]?.({ type: "message_start", message: interactiveMessage }, gate.ctx);
+		entries.push({ type: "message", id: "entry-interactive", message: interactiveMessage });
 		gate.handlers.message_start?.[0]?.({ type: "message_start", message: rpcMessage }, gate.ctx);
 		entries.push({ type: "message", id: "entry-rpc-copy", message: rpcMessage });
 		await gate.toolCall({ command: "npm test" });
 		const intent = gate.requests[0].messages[0].content;
 		expect(intent.match(/zxqvfp-authorize/g)?.length ?? 0).toBe(1);
+
+		entries.splice(0, 1);
+		gate.requests.length = 0;
+		await gate.toolCall({ command: "npm test -- --repeat" });
+		expect(gate.requests[0].messages[0].content).not.toContain("zxqvfp-authorize");
 	});
 
 	test("string-form message content correlates the same as array content", async () => {
