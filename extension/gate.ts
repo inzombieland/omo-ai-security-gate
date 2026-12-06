@@ -6,7 +6,6 @@ import { dirname, join } from "node:path";
 import {
 	SECURITY_CLASSIFIER_SYSTEM_PROMPT,
 	buildClassifierUserMessage,
-	deriveDecision,
 	extractConversationEvidence,
 	isExecutableTool,
 	parseClassifierOutput,
@@ -34,7 +33,6 @@ export interface GateOptions {
 	envPrefix: "OMO" | "PI";
 	agentDir: string;
 	matcherFor: (ctx: any) => ((entry: UserEvidenceEntry) => boolean) | undefined;
-	authorizationUnavailable: boolean;
 }
 
 export function gateDisabled(prefix: GateOptions["envPrefix"]): boolean {
@@ -374,17 +372,6 @@ export function registerGate(pi: GateAPI, options: GateOptions): void {
 			verdict = result.verdict;
 			model = result.model;
 			llmDecision = verdict.decision;
-			if (options.authorizationUnavailable) {
-				const decision = deriveDecision(verdict.risk, "unknown");
-				verdict = {
-					...verdict,
-					authorization: "unknown",
-					decision,
-					reason: decision === "ask" && !verdict.reason.trim()
-						? "pi не предоставляет надёжную атрибуцию авторизации. Требуется подтверждение человека."
-						: verdict.reason,
-				};
-			}
 			modelAttempts = result.attempts;
 			usage = result.usage;
 			evidenceFlags.toolInputTruncated = result.toolInputTruncated;

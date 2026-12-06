@@ -208,6 +208,5 @@ export default function (pi: ExtensionAPI) {
 		envPrefix: "OMO",
 		agentDir: join(homedir(), ".omo", "agent"),
 		matcherFor: userEntryMatcherFor,
-		authorizationUnavailable: false,
 	});
 }
