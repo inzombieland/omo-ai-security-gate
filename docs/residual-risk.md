@@ -260,8 +260,35 @@ trusting a project already means trusting its executable extension code, which i
 strictly stronger capability. Untrusted projects cannot redirect the classifier in either
 host — that boundary is never residual.
 
+### RR-14: Low-risk Allows Pass Despite Redacted Input Values
+
+When redaction scrubs secret-shaped values from tool input and the classifier scores the
+action `low` risk, the allow passes without human confirmation — the redacted-input
+escalation is proportional, firing only for non-low risk. The accepted residual: an action
+whose true criticality depends on the hidden *values* rather than the visible structure
+(e.g. a destructive operation against an opaque random-looking target, or code executed
+out of a redacted variable) can be under-scored to `low` and lose the human backstop.
+
+Accepted because the residual is narrow in both directions. Redaction hides values, never
+structure: operation types, targets, pipes, destinations and the positions of the hidden
+values all reach the classifier, and the `‹redacted›` markers themselves inform scoring.
+Measured against the production classifier model (2026-12-06, live eval): markers do not
+inflate risk scoring — identical commands score the same whether the value is redacted or
+visible — while a hidden value in the decisive position (code executed out of a redacted
+variable) is already scored cautious without any prompt instruction, and credential export
+with a redacted bearer token stays high. The static layer analyzes the original unredacted
+input, so the catastrophic floor (exfiltration, pipes to shells, destructive shapes) is
+unaffected by what the classifier cannot see. And a genuinely low-risk structure is
+low-impact whatever values it carries. The alternative was measurably worse: unconditional
+escalation fired on every secret-shaped incidental value — including the type annotations
+and fixture-like strings that security-code review sessions carry by nature — transferring
+verification to a human who cannot reconstruct what was hidden either (production audit,
+2026-12-06: compress of a gate-code review escalated on redacted TypeScript type names,
+with no recoverable danger the human could assess).
+
 ## Adjudication Log
 
 | Date | Family | Decision |
 |---|---|---|
 | 2026-12-06 | RR-1 through RR-13 | Initial registry, verified against live probes of `staticDeny` and the documented attribution design. |
+| 2026-12-06 | RR-14 | Accepted: proportional redaction escalation replaces unconditional, evidenced by production friction on security-code review sessions; backstops are static analysis on unredacted input, marker-informed scoring, and low-risk structures being low-impact by construction. |

@@ -384,8 +384,12 @@ export function registerGate(pi: GateAPI, options: GateOptions): void {
 			evidenceFlags.truncatedUserMessages = result.truncatedUserMessages;
 			evidenceFlags.staleEvidence = result.staleEvidence;
 			// Incomplete evidence never auto-allows: what the classifier could not see,
-			// it could not score. Redacted secrets and truncated inputs make the risk
-			// score itself unreliable, so every allow escalates. Omitted user messages
+			// it could not score. Truncated inputs hide contiguous structure — whole
+			// operations can sit in the missing middle — so every allow escalates.
+			// Redaction is weaker blindness: it hides values, never structure, and the
+			// static layer analyzes the original unredacted input, so the catastrophic
+			// floor is unaffected — a low-risk shape stays low-impact whatever values
+			// hide in it, and only non-low allows escalate. Omitted user messages
 			// only weaken authorization evidence, so they escalate exactly the decisions
 			// that depend on it — medium-risk allows; low risk is authorization-independent.
 			if (verdict.decision === "allow" && staticEscalation) {
@@ -397,7 +401,7 @@ export function registerGate(pi: GateAPI, options: GateOptions): void {
 					decision: "ask",
 					reason: `${staticViolation?.reason ?? ""} ${hint}Требуется подтверждение пользователя.`,
 				};
-			} else if (verdict.decision === "allow" && result.redactedInput) {
+			} else if (verdict.decision === "allow" && result.redactedInput && verdict.risk !== "low") {
 				verdict = {
 					...verdict,
 					decision: "ask",

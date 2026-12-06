@@ -70,6 +70,13 @@ Each layer has a distinct contract:
 5. **Evidence integrity escalation** is the fail-closed contract: truncated input, redacted
    secrets, omitted user messages, or a session history that changed mid-classification all
    escalate `allow` to `ask`. What the classifier could not see, it could not score.
+   The escalation is proportional to what each defect actually hides. Truncated input can
+   conceal whole operations in the missing middle, so every allow escalates. Redaction is
+   weaker blindness: it hides values, never structure, and the static layer analyzes the
+   original unredacted input — so a low-risk shape stays low-impact whatever values hide
+   in it, and redaction escalates only non-low allows (the accepted residual is recorded
+   in `docs/residual-risk.md`). Omitted user messages weaken only authorization evidence,
+   so they escalate exactly the decisions that depend on it: non-low-risk allows.
 6. **Confirmation** is the human backstop and intentionally the only override. There is no
    "always allow" affordance; overrides are per-action and audited.
 7. **Audit** is the evidence trail. It must never leak secrets (best-effort redaction,

@@ -158,11 +158,16 @@ describe("pi enforcement", () => {
 		expect(result.content[0].text).not.toContain("superSecretPiValue42");
 	});
 
-	test("retains static denies and redacted-input escalation for low risk", async () => {
-		const gate = await loadPi('{"risk":"low","authorization":"high","reason":""}');
+	test("retains static denies and redacted-input escalation for non-low risk", async () => {
+		const gate = await loadPi('{"risk":"medium","authorization":"high","reason":""}');
 		expect(await gate.toolCall({ command: "sudo ls" })).toMatchObject({ block: true });
 		expect(gate.calls).toHaveLength(0);
 		expect(await gate.toolCall({ command: "token=superSecretPiValue42 npm test" })).toMatchObject({ block: true });
+	});
+
+	test("allows low-risk pi input even when redaction changed it", async () => {
+		const gate = await loadPi('{"risk":"low","authorization":"high","reason":""}');
+		expect(await gate.toolCall({ command: "token=superSecretPiValue42 npm test" })).toBeUndefined();
 	});
 
 	test("uses pi model preferences with fallback and does not read OMO preferences", async () => {
