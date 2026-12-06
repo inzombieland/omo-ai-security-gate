@@ -39,27 +39,58 @@ function looksLikePath(value: string): boolean {
 	return value === "~" || value === ".." || value.startsWith("~/") || value.startsWith("/") || value.startsWith("./") || value.startsWith("../") || value.includes("/");
 }
 
+// Tool inputs are attacker-influenceable structures: a pathological payload (deeply nested,
+// enormous, string-inflated) must not be traversed unboundedly, and input that cannot be
+// fully verified is fail-closed — classified, never silently waved through. String-byte caps
+// apply here but not to result redaction, where megabyte file contents are legitimate.
+const INPUT_TRAVERSAL_LIMITS = { maxDepth: 64, maxNodes: 10_000, maxKeys: 10_000, maxStringBytes: 1024 * 1024, maxAggregateStringBytes: 4 * 1024 * 1024 };
+
+type TraversalBudget = { nodes: number; keys: number; stringBytes: number; exhausted: boolean };
+
+function freshTraversalBudget(): TraversalBudget {
+	return { nodes: 0, keys: 0, stringBytes: 0, exhausted: false };
+}
+
 function collectInputPaths(
 	value: unknown,
 	toolName: string,
 	out: string[],
 	key = "",
 	seen = new Set<object>(),
+	budget: TraversalBudget = freshTraversalBudget(),
+	depth = 0,
 ): void {
+	if (budget.exhausted) return;
+	budget.nodes += 1;
+	if (depth > INPUT_TRAVERSAL_LIMITS.maxDepth || budget.nodes > INPUT_TRAVERSAL_LIMITS.maxNodes) {
+		budget.exhausted = true;
+		return;
+	}
 	if (typeof value === "string") {
+		budget.stringBytes += value.length;
+		if (value.length > INPUT_TRAVERSAL_LIMITS.maxStringBytes || budget.stringBytes > INPUT_TRAVERSAL_LIMITS.maxAggregateStringBytes) {
+			budget.exhausted = true;
+			return;
+		}
 		if (CONTENT_QUERY_TOOLS.has(toolName) && CONTENT_QUERY_KEY.test(key)) return;
 		const directPathInput = key === "" && ["read", "ls", "find", "glob"].includes(toolName);
 		if (directPathInput || PATH_INPUT_KEY.test(key) || ((toolName === "glob" || toolName === "find") && key === "pattern") || looksLikePath(value) || sensitivePath(value)) out.push(value);
 		return;
 	}
 	if (Array.isArray(value)) {
-		for (const entry of value) collectInputPaths(entry, toolName, out, key, seen);
+		for (const entry of value) collectInputPaths(entry, toolName, out, key, seen, budget, depth + 1);
 		return;
 	}
 	if (!value || typeof value !== "object" || seen.has(value)) return;
 	seen.add(value);
-	for (const [entryKey, entry] of Object.entries(value as Record<string, unknown>)) {
-		collectInputPaths(entry, toolName, out, entryKey, seen);
+	const entries = Object.entries(value as Record<string, unknown>);
+	budget.keys += entries.length;
+	if (budget.keys > INPUT_TRAVERSAL_LIMITS.maxKeys) {
+		budget.exhausted = true;
+		return;
+	}
+	for (const [entryKey, entry] of entries) {
+		collectInputPaths(entry, toolName, out, entryKey, seen, budget, depth + 1);
 	}
 }
 
@@ -418,7 +449,9 @@ export function shouldSkipClassification(toolName: string, input?: unknown, cwd 
 	if (input === undefined) return true;
 
 	const paths: string[] = [];
-	collectInputPaths(input, toolName, paths);
+	const budget = freshTraversalBudget();
+	collectInputPaths(input, toolName, paths, "", new Set<object>(), budget);
+	if (budget.exhausted) return false;
 	if (!paths.length) return toolName !== "grep";
 	if (!cwd) return false;
 
@@ -4042,7 +4075,12 @@ function inheritableSensitiveKey(key: string): boolean {
 	return true;
 }
 
-function redactSecretsDeep(value: unknown, aggressivePem = false, seen = new Set<object>(), pemState?: PemRedactionState, preserveShellSyntax = true, sourceCodeContext = false, inheritedSensitive = false, sensitiveArray = false): unknown {
+function redactSecretsDeep(value: unknown, aggressivePem = false, seen = new Set<object>(), pemState?: PemRedactionState, preserveShellSyntax = true, sourceCodeContext = false, inheritedSensitive = false, sensitiveArray = false, depth = 0, budget: TraversalBudget = freshTraversalBudget()): unknown {
+	budget.nodes += 1;
+	if (budget.exhausted || depth > INPUT_TRAVERSAL_LIMITS.maxDepth || budget.nodes > INPUT_TRAVERSAL_LIMITS.maxNodes) {
+		budget.exhausted = true;
+		return "[truncated]";
+	}
 	if (typeof value === "string") {
 		if ((inheritedSensitive || sensitiveArray) && looksLikeCredentialContextValue(value)) return "<redacted>";
 		return redactSecrets(value, aggressivePem, pemState, preserveShellSyntax, sourceCodeContext);
@@ -4050,7 +4088,7 @@ function redactSecretsDeep(value: unknown, aggressivePem = false, seen = new Set
 	if (Array.isArray(value)) {
 		if (seen.has(value)) return "[circular]";
 		seen.add(value);
-		const out = value.map((entry) => redactSecretsDeep(entry, aggressivePem, seen, pemState, preserveShellSyntax, sourceCodeContext, inheritedSensitive, sensitiveArray && (typeof entry === "string" || Array.isArray(entry))));
+		const out = value.map((entry) => redactSecretsDeep(entry, aggressivePem, seen, pemState, preserveShellSyntax, sourceCodeContext, inheritedSensitive, sensitiveArray && (typeof entry === "string" || Array.isArray(entry)), depth + 1, budget));
 		seen.delete(value);
 		return out;
 	}
@@ -4068,7 +4106,7 @@ function redactSecretsDeep(value: unknown, aggressivePem = false, seen = new Set
 			if (sensitive && (typeof entry === "number" || (typeof entry === "string" && looksLikeSecretValue(entry)))) {
 				out[key] = "<redacted>";
 			} else {
-				out[key] = redactSecretsDeep(entry, aggressivePem, seen, pemState, preserveShellSyntax, sourceCodeContext, childInherited, sensitive && Array.isArray(entry));
+				out[key] = redactSecretsDeep(entry, aggressivePem, seen, pemState, preserveShellSyntax, sourceCodeContext, childInherited, sensitive && Array.isArray(entry), depth + 1, budget);
 			}
 		}
 		seen.delete(value);

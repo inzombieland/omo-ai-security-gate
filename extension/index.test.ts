@@ -1962,7 +1962,7 @@ describe("ai security gate extension", () => {
 		expect(written).not.toContain("abcdef1234567890abcd");
 	});
 
-	test("withholds tool output instead of throwing when redaction itself fails", async () => {
+	test("truncates over-deep structured output instead of crashing the redaction pass", async () => {
 		const { toolResult } = loadExtension();
 		let deep: Record<string, unknown> = {};
 		for (let i = 0; i < 200000; i++) deep = { a: deep };
@@ -1975,13 +1975,13 @@ describe("ai security gate extension", () => {
 				isError: false,
 			},
 			ctxWithClassifier("unused"),
-		) as { content: { text: string }[] } | undefined;
+		) as { content: { text: string }[]; structuredContent?: unknown } | undefined;
 		expect(result).toBeDefined();
-		expect(result?.content[0].text).toContain("withheld");
 		expect(result?.content[0].text).not.toContain("abc123secret");
+		expect(JSON.stringify(result?.structuredContent)).toContain("[truncated]");
 	});
 
-	test("withholds details instead of leaving the original nested object in place", async () => {
+	test("truncates over-deep details so the secret leaf never passes through", async () => {
 		const { toolResult } = loadExtension();
 		let deep: Record<string, unknown> = { password: "DemoPass42" };
 		for (let i = 0; i < 20000; i++) deep = { a: deep };
@@ -1996,7 +1996,7 @@ describe("ai security gate extension", () => {
 			ctxWithClassifier("unused"),
 		) as { details?: unknown } | undefined;
 		expect(result).toBeDefined();
-		expect(result?.details).toEqual({});
+		expect(JSON.stringify(result?.details)).not.toContain("DemoPass42");
 	});
 
 	test("returns a static deny without waiting for a hung audit write", async () => {

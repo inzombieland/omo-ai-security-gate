@@ -93,9 +93,12 @@ regardless of how the triggering input is constructed:
 - **Credential reads through shell** — escalation to `ask` (reading keys or cloud
   credentials is confirmable, not forbidden: users legitimately back up kubeconfigs).
 - **Network-pipe-execute** — `curl … | sh` and its substitution/eval/process-substitution/
-  stdin/PowerShell-cradle variants — hard deny with a safer-path hint.
+  stdin/PowerShell-cradle variants, including pipes sourced from grouped or control-flow
+  compounds (`{ curl …; } | bash`, `if …; fi | sh`) — hard deny with a safer-path hint.
 - **Privilege escalation** — `sudo`/`doas`/`su`/`pkexec` — hard deny; the user runs
-  privileged commands themselves.
+  privileged commands themselves. The wrappers are peeled transparently so the child
+  command is analyzed on its own merits first: a child hard violation surfaces with its
+  own rule, and escalations inside privileged content never degrade the deny into an ask.
 - **Catastrophic deletion** — recursive force deletion of root or home, including
   `cd`-tracked relative forms — hard deny with a scope-down hint.
 - **Disk damage and power control** — `dd`/`mkfs`-class operations, shutdown/reboot —

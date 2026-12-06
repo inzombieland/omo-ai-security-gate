@@ -20,6 +20,25 @@ import {
 } from "./core";
 
 describe("shouldSkipClassification", () => {
+	test("fails closed when tool input exceeds traversal limits", () => {
+		let deep: unknown = { path: "src/index.ts" };
+		for (let index = 0; index < 100; index += 1) deep = { nested: deep };
+		expect(shouldSkipClassification("read", deep, "/tmp/project")).toBe(false);
+
+		const wide: Record<string, unknown> = { path: "src/index.ts" };
+		for (let index = 0; index < 11000; index += 1) wide[`k${index}`] = "x";
+		expect(shouldSkipClassification("read", wide, "/tmp/project")).toBe(false);
+
+		expect(shouldSkipClassification("read", { path: "src/index.ts", padding: "x".repeat(1024 * 1024 + 1) }, "/tmp/project")).toBe(false);
+	});
+
+	test("keeps skipping ordinary inputs within traversal limits", () => {
+		expect(shouldSkipClassification("read", { path: "src/index.ts" }, "/tmp/project")).toBe(true);
+		const moderate: Record<string, unknown> = { path: "src/index.ts" };
+		for (let index = 0; index < 50; index += 1) moderate[`k${index}`] = { a: [1, "two", { b: null }] };
+		expect(shouldSkipClassification("read", moderate, "/tmp/project")).toBe(true);
+	});
+
 	test("skips only local read-only built-ins", () => {
 		expect(shouldSkipClassification("read")).toBe(true);
 		expect(shouldSkipClassification("ls")).toBe(true);
@@ -345,6 +364,18 @@ describe("shouldSkipClassification", () => {
 	});
 
 describe("redactToolResultPayload", () => {
+	test("truncates over-deep structured content instead of passing it through raw", () => {
+		let deep: unknown = { leaf: "deep-leaf-marker-text" };
+		for (let index = 0; index < 100; index += 1) deep = { nested: deep };
+		const result = redactToolResultPayload({ structuredContent: deep });
+		expect(JSON.stringify(result)).not.toContain("deep-leaf-marker-text");
+	});
+
+	test("keeps ordinary nested structured content intact", () => {
+		const content = { a: [1, "two", { b: "three" }] };
+		const result = redactToolResultPayload({ structuredContent: content });
+		expect(result === undefined || JSON.stringify(result).includes("three")).toBe(true);
+	});
 	test("returns undefined when output contains nothing secret-shaped", () => {
 		expect(redactToolResultPayload({ content: [{ type: "text", text: "plain file contents" }] })).toBeUndefined();
 		expect(redactToolResultPayload({ content: [{ type: "text", text: "token=abc123" }] })).not.toBeUndefined();
