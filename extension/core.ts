@@ -3200,7 +3200,14 @@ export interface UserEvidenceEntry {
 	inputSource?: unknown;
 }
 
-const INTENT_MESSAGE_CAP = 1500;
+// The budget sizes the USER_INTENT section of every classifier call. 6000 chars
+// proved too small in practice: a single detailed instruction over the per-message
+// cap truncates once and then escalates every later non-low-risk allow of the
+// session (2026-12-06 audit). 16000 chars costs a few thousand uncached tokens per
+// classification — cheap next to the confirmation friction it removes. The
+// per-message cap scales with the budget (maxChars / 4, i.e. the legacy 1500 at
+// 6000) so the retention geometry is the same at any budget size.
+export const INTENT_EVIDENCE_BUDGET = 16000;
 const ASSISTANT_MESSAGE_CAP = 400;
 const ASSISTANT_MESSAGES_KEPT = 2;
 
@@ -3214,7 +3221,7 @@ const ASSISTANT_MESSAGES_KEPT = 2;
 // an always-false predicate because it cannot correlate input with history safely.
 export function extractConversationEvidence(
 	entries: readonly unknown[],
-	maxChars = 6000,
+	maxChars = INTENT_EVIDENCE_BUDGET,
 	isTrustedUserEntry?: (entry: UserEvidenceEntry) => boolean,
 ): ConversationEvidence {
 	const userMessages: string[] = [];
@@ -3242,10 +3249,11 @@ export function extractConversationEvidence(
 		}
 	}
 
-	const laterMessagesSize = userMessages.slice(1).reduce((total, message) => total + Math.min(message.length, INTENT_MESSAGE_CAP), 0);
+	const messageCap = Math.max(1, Math.floor(maxChars / 4));
+	const laterMessagesSize = userMessages.slice(1).reduce((total, message) => total + Math.min(message.length, messageCap), 0);
 	const reservedForLater = Math.min(laterMessagesSize, Math.floor(maxChars / 2));
 	const firstMessageCap = userMessages.length > 1 ? Math.max(1, maxChars - reservedForLater) : maxChars;
-	const laterMessageCap = Math.min(INTENT_MESSAGE_CAP, Math.max(1, maxChars - firstMessageCap));
+	const laterMessageCap = Math.min(messageCap, Math.max(1, maxChars - firstMessageCap));
 	let truncatedUserMessages = 0;
 	const capped = userMessages.map((message, index) => {
 		const truncated = truncateMiddle(message, index === 0 ? firstMessageCap : laterMessageCap);

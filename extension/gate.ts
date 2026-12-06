@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { appendFile, chmod, mkdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import {
+	INTENT_EVIDENCE_BUDGET,
 	SECURITY_CLASSIFIER_SYSTEM_PROMPT,
 	buildClassifierUserMessage,
 	extractConversationEvidence,
@@ -202,7 +203,7 @@ export function registerGate(pi: GateAPI, options: GateOptions): void {
 	async function evidenceChangedSince(ctx: any, evidence: { userIntent: string; agentContext: string }, version: string | undefined): Promise<boolean> {
 		if (!version || sessionHistoryVersion(ctx.sessionManager) === version) return false;
 		try {
-			const current = extractConversationEvidence(await readBranchEntries(ctx), 6000, options.matcherFor(ctx));
+			const current = extractConversationEvidence(await readBranchEntries(ctx), INTENT_EVIDENCE_BUDGET, options.matcherFor(ctx));
 			return current.userIntent !== evidence.userIntent || current.agentContext !== evidence.agentContext;
 		} catch {
 			return true;
@@ -210,12 +211,12 @@ export function registerGate(pi: GateAPI, options: GateOptions): void {
 	}
 
 	// ctx is `any` because the host extension context is loosely typed, same as in resolveModels.
-	async function classify(event: { toolName: string; input: unknown }, ctx: any, toolDescription?: string): Promise<{ verdict: ClassifierVerdict; model: string; toolInputTruncated: boolean; redactedInput: boolean; intentOmitted: boolean; staleEvidence: boolean; attempts: number; usage?: Record<string, number> }> {
+	async function classify(event: { toolName: string; input: unknown }, ctx: any, toolDescription?: string): Promise<{ verdict: ClassifierVerdict; model: string; toolInputTruncated: boolean; redactedInput: boolean; intentOmitted: boolean; omittedUserMessages: number; truncatedUserMessages: number; staleEvidence: boolean; attempts: number; usage?: Record<string, number> }> {
 		const models = resolveModels(ctx);
 		if (!models.length) throw new Error("no classifier model with configured auth");
 
 		const entries = await readBranchEntries(ctx);
-		const evidence = extractConversationEvidence(entries, 6000, options.matcherFor(ctx));
+		const evidence = extractConversationEvidence(entries, INTENT_EVIDENCE_BUDGET, options.matcherFor(ctx));
 		// The LLM roundtrip can take tens of seconds. This best-effort version only
 		// decides whether the branch is worth re-reading; the comparison below is on
 		// the evidence the classifier actually uses, so sibling tool results do not
@@ -269,6 +270,8 @@ export function registerGate(pi: GateAPI, options: GateOptions): void {
 					toolInputTruncated: built.truncated,
 					redactedInput: built.redactedExecutableInput,
 					intentOmitted: evidence.omittedUserMessages > 0 || evidence.truncatedUserMessages > 0,
+					omittedUserMessages: evidence.omittedUserMessages,
+					truncatedUserMessages: evidence.truncatedUserMessages,
 					staleEvidence,
 					attempts,
 					usage: usageMetrics(response.usage),
@@ -365,7 +368,7 @@ export function registerGate(pi: GateAPI, options: GateOptions): void {
 		let classifierError: string | undefined;
 		let modelAttempts: number | undefined;
 		let usage: Record<string, number> | undefined;
-		const evidenceFlags = { toolInputTruncated: false, redactedInput: false, intentOmitted: false, staleEvidence: false };
+		const evidenceFlags = { toolInputTruncated: false, redactedInput: false, intentOmitted: false, omittedUserMessages: 0, truncatedUserMessages: 0, staleEvidence: false };
 		const classifyStarted = performance.now();
 		try {
 			const result = await classify(event, ctx, lookupToolDescription(event.toolName));
@@ -377,6 +380,8 @@ export function registerGate(pi: GateAPI, options: GateOptions): void {
 			evidenceFlags.toolInputTruncated = result.toolInputTruncated;
 			evidenceFlags.redactedInput = result.redactedInput;
 			evidenceFlags.intentOmitted = result.intentOmitted;
+			evidenceFlags.omittedUserMessages = result.omittedUserMessages;
+			evidenceFlags.truncatedUserMessages = result.truncatedUserMessages;
 			evidenceFlags.staleEvidence = result.staleEvidence;
 			// Incomplete evidence never auto-allows: what the classifier could not see,
 			// it could not score. Redacted secrets and truncated inputs make the risk
@@ -458,7 +463,9 @@ export function registerGate(pi: GateAPI, options: GateOptions): void {
 			...(staticError ? { staticError } : {}),
 			...(evidenceFlags.toolInputTruncated ? { toolInputTruncated: true } : {}),
 			...(evidenceFlags.redactedInput ? { redactedInput: true } : {}),
-			...(evidenceFlags.intentOmitted ? { intentOmitted: true } : {}),
+			...(evidenceFlags.intentOmitted
+				? { intentOmitted: true, omittedUserMessages: evidenceFlags.omittedUserMessages, truncatedUserMessages: evidenceFlags.truncatedUserMessages }
+				: {}),
 			...(evidenceFlags.staleEvidence ? { staleEvidence: true } : {}),
 			...(source === "llm"
 				? { risk: verdict.risk, authorization: verdict.authorization }

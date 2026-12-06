@@ -4,6 +4,7 @@ import { chmodSync, closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, s
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { INTENT_EVIDENCE_BUDGET } from "./core.ts";
 import extensionFactory from "./index.ts";
 
 const auditLogPath = join(mkdtempSync(join(tmpdir(), "omo-gate-audit-")), "audit.jsonl");
@@ -1198,7 +1199,8 @@ describe("ai security gate extension", () => {
 		const entries = [
 			{ type: "message", inputSource: "interactive", message: { role: "user", content: "работай над проектом, разрешаю push в feature-ветки", timestamp: 0 } },
 		];
-		for (let index = 1; index <= 15; index += 1) {
+		const messageCount = Math.ceil(INTENT_EVIDENCE_BUDGET / 1000) + 10;
+		for (let index = 1; index <= messageCount; index += 1) {
 			entries.push({
 				type: "message",
 				inputSource: "interactive",
@@ -1234,7 +1236,7 @@ describe("ai security gate extension", () => {
 			sessionManager: { getBranch: () => unknown };
 		};
 		ctx.sessionManager.getBranch = () => [
-			{ type: "message", inputSource: "interactive", message: { role: "user", content: `разрешаю push ${"x".repeat(7000)} но ничего не удаляй`, timestamp: 1 } },
+			{ type: "message", inputSource: "interactive", message: { role: "user", content: `разрешаю push ${"x".repeat(INTENT_EVIDENCE_BUDGET + 4000)} но ничего не удаляй`, timestamp: 1 } },
 		];
 		const result = await toolCall(
 			{ toolName: "bash", input: { command: "git push origin feature" } },
@@ -1274,6 +1276,34 @@ describe("ai security gate extension", () => {
 		expect(redactedEntry?.redactedInput).toBe(true);
 		expect(redactedEntry?.toolInputTruncated).toBeUndefined();
 		expect(redactedEntry?.intentOmitted).toBeUndefined();
+	});
+
+	test("audit records omitted and truncated user message counts, not just the collapsed flag", async () => {
+		const { toolCall } = loadExtension();
+		const omittedMarker = "audit-omitted-counts-probe";
+		await toolCall(
+			{ toolName: "bash", input: { command: `git push origin ${omittedMarker}` } },
+			ctxWithOmittedUserMessages('{"risk":"medium","authorization":"high","reason":""}'),
+		);
+		const omittedEntry = (await readAuditEntriesWith(omittedMarker)).find((item) => typeof item.input === "string" && item.input.includes(omittedMarker));
+		expect(omittedEntry?.intentOmitted).toBe(true);
+		expect(omittedEntry?.omittedUserMessages).toBeGreaterThan(0);
+		expect(omittedEntry?.truncatedUserMessages).toBe(0);
+
+		// A single oversized first message truncates in the middle but omits nothing:
+		// the two counters must stay distinguishable for the escalation statistics.
+		const truncatedMarker = "audit-truncated-counts-probe";
+		const ctx = ctxWithClassifier('{"risk":"medium","authorization":"high","reason":""}') as {
+			sessionManager: { getBranch: () => unknown };
+		};
+		ctx.sessionManager.getBranch = () => [
+			{ type: "message", inputSource: "interactive", message: { role: "user", content: `HEAD-${"x".repeat(40000)}-TAIL`, timestamp: 1 } },
+		];
+		await toolCall({ toolName: "bash", input: { command: `git push origin ${truncatedMarker}` } }, ctx as never);
+		const truncatedEntry = (await readAuditEntriesWith(truncatedMarker)).find((item) => typeof item.input === "string" && item.input.includes(truncatedMarker));
+		expect(truncatedEntry?.intentOmitted).toBe(true);
+		expect(truncatedEntry?.omittedUserMessages).toBe(0);
+		expect(truncatedEntry?.truncatedUserMessages).toBe(1);
 	});
 
 	test("blocks critical risk even when the classifier claims explicit user authorization", async () => {

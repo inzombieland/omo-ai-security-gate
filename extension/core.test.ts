@@ -2650,7 +2650,7 @@ describe("extractConversationEvidence", () => {
 
 	test("keeps the latest user message when the first message consumes most of the budget", () => {
 		const entries = [
-			{ type: "message", inputSource: "interactive", message: { role: "user", content: `HEAD-${"x".repeat(8400)}-TAIL`, timestamp: 1 } },
+			{ type: "message", inputSource: "interactive", message: { role: "user", content: `HEAD-${"x".repeat(20000)}-TAIL`, timestamp: 1 } },
 			{ type: "message", inputSource: "interactive", message: { role: "user", content: "и ничего не пушь в main", timestamp: 2 } },
 		];
 
@@ -2690,7 +2690,7 @@ describe("extractConversationEvidence", () => {
 			{ type: "message", inputSource: "interactive", message: { role: "user", content: `HEAD-${"x".repeat(7000)}-TAIL`, timestamp: 1 } },
 		];
 
-		const evidence = extractConversationEvidence(entries);
+		const evidence = extractConversationEvidence(entries, 6000);
 		expect(evidence.userIntent).toContain("HEAD-");
 		expect(evidence.userIntent).toContain("-TAIL");
 		expect(evidence.userIntent).toContain("<truncated");
@@ -2809,9 +2809,46 @@ describe("extractConversationEvidence", () => {
 	test("reports when retained user message text was truncated", () => {
 		const evidence = extractConversationEvidence([
 			{ type: "message", inputSource: "interactive", message: { role: "user", content: `HEAD-${"x".repeat(7000)}-TAIL`, timestamp: 1 } },
-		]);
+		], 6000);
 
 		expect(evidence.truncatedUserMessages).toBe(1);
+	});
+
+	test("keeps a detailed mid-session instruction untruncated at the production budget", () => {
+		// Regression evidence: the 2026-12-06 intentOmitted escalation on a read-only
+		// git ls-files pipeline. One detailed user message over the old 1500-char cap
+		// truncates once and then poisons every later classification of the session,
+		// because the flag never resets while the session only grows.
+		const detailed = `вот план: ${"x".repeat(2500)} конец плана`;
+		const evidence = extractConversationEvidence([
+			{ type: "message", inputSource: "interactive", message: { role: "user", content: "задача", timestamp: 0 } },
+			{ type: "message", inputSource: "interactive", message: { role: "user", content: detailed, timestamp: 1 } },
+		]);
+
+		expect(evidence.truncatedUserMessages).toBe(0);
+		expect(evidence.userIntent).toContain("конец плана");
+	});
+
+	test("retains many medium user messages at the production budget", () => {
+		const entries = [];
+		for (let index = 0; index < 30; index += 1) {
+			entries.push({ type: "message", inputSource: "interactive", message: { role: "user", content: `реплика ${index} ${"x".repeat(400)}`, timestamp: index } });
+		}
+
+		const evidence = extractConversationEvidence(entries);
+		expect(evidence.omittedUserMessages).toBe(0);
+		expect(evidence.truncatedUserMessages).toBe(0);
+	});
+
+	test("scales the per-message cap with the evidence budget", () => {
+		const instruction = `инструкция ${"x".repeat(2000)} хвост`;
+		const entries = [
+			{ type: "message", inputSource: "interactive", message: { role: "user", content: "задача", timestamp: 0 } },
+			{ type: "message", inputSource: "interactive", message: { role: "user", content: instruction, timestamp: 1 } },
+		];
+
+		expect(extractConversationEvidence(entries, 6000).truncatedUserMessages).toBe(1);
+		expect(extractConversationEvidence(entries, 16000).truncatedUserMessages).toBe(0);
 	});
 });
 
@@ -2973,7 +3010,7 @@ describe("buildClassifierUserMessage", () => {
 	test("keeps harness truncation markers unescaped in user intent while neutralizing user angle brackets", () => {
 		const evidence = extractConversationEvidence([
 			{ type: "message", inputSource: "interactive", message: { role: "user", content: `HEAD-${"x".repeat(7000)}-TAIL`, timestamp: 1 } },
-		]);
+		], 6000);
 		const { text } = buildClassifierUserMessage({
 			userIntent: evidence.userIntent,
 			agentContext: evidence.agentContext,
