@@ -11,7 +11,8 @@ One policy and two adapters, selected by a single entry point: no changes to an 
 ```
 native permission rules (preset + user rules)   ← OmO/senpi only
   → static hard-deny (no LLM): curl|bash, sudo, rm -rf /, sending keys to the network, dd/mkfs
-  → static escalation to ask (no LLM): reading keys and cloud credentials via shell
+  → static escalation to ask (no LLM): reading keys and cloud credentials via shell,
+    destructive git (push --force, reset --hard, clean -f, checkout/restore discarding changes, …)
     → AI classifier (small fast model): risk × authorization
       → deterministic decision matrix: allow / ask / deny
         → audit JSONL

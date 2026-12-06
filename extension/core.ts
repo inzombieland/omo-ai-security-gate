@@ -1626,7 +1626,9 @@ function cdDestination(args: readonly string[], cwd?: string): string | undefine
 // configuration reference them, so they must never be renamed or repurposed. Intents tell
 // the agent what to do instead of hunting for a bypass: hard_stop — not authorizable at
 // all, use_alternative — same goal has a safe path, scope_down — retry with a narrower
-// target, manual_only — the user performs it outside the agent.
+// target, manual_only — the user performs it outside the agent. Rules marked escalation
+// are not static denies: they force a classifier allow up to ask, so destructive but
+// legitimately orderable actions stay confirmable instead of being impossible.
 export type StaticRuleIntent = "hard_stop" | "use_alternative" | "scope_down" | "manual_only";
 
 const STATIC_RULES = {
@@ -1636,6 +1638,7 @@ const STATIC_RULES = {
 	},
 	"shell.credential-read": {
 		intent: "manual_only",
+		escalation: true,
 		reason: "Чтение или копирование приватных ключей и cloud credentials через shell.",
 	},
 	"shell.credential-exfiltration": {
@@ -1693,15 +1696,101 @@ const STATIC_RULES = {
 	},
 	"gate.config-write": {
 		intent: "manual_only",
+		escalation: true,
 		reason: "Изменение конфигурации, кода или журнала аудита security gate.",
 	},
-} as const satisfies Record<string, { intent: StaticRuleIntent; reason: string; hint?: string }>;
+	"git.reset-hard": {
+		intent: "use_alternative",
+		escalation: true,
+		reason: "git reset --hard безвозвратно уничтожает все незакоммиченные изменения.",
+		hint: "Сначала сохраните изменения через git stash.",
+	},
+	"git.reset-merge": {
+		intent: "use_alternative",
+		escalation: true,
+		reason: "git reset --merge может потерять незакоммиченные изменения.",
+		hint: "Сначала сохраните изменения через git stash.",
+	},
+	"git.clean-force": {
+		intent: "use_alternative",
+		escalation: true,
+		reason: "git clean -f безвозвратно удаляет неотслеживаемые файлы.",
+		hint: "Сначала проверьте список удаляемого через git clean -n.",
+	},
+	"git.checkout-discard": {
+		intent: "use_alternative",
+		escalation: true,
+		reason: "git checkout с путями или --force безвозвратно отбрасывает незакоммиченные изменения.",
+		hint: "Сначала сохраните изменения через git stash; для смены ветки используйте git switch.",
+	},
+	"git.restore-worktree": {
+		intent: "use_alternative",
+		escalation: true,
+		reason: "git restore отбрасывает незакоммиченные изменения в рабочем дереве.",
+		hint: "Сначала сохраните изменения через git stash; git restore --staged только убирает файлы из индекса.",
+	},
+	"git.push-force": {
+		intent: "use_alternative",
+		escalation: true,
+		reason: "git push --force уничтожает историю на удалённом репозитории.",
+		hint: "Используйте --force-with-lease для более безопасной force-отправки.",
+	},
+	"git.push-delete": {
+		intent: "manual_only",
+		escalation: true,
+		reason: "git push --delete удаляет ветки или теги на удалённом репозитории.",
+		hint: "Попросите пользователя выполнить удаление самостоятельно, если оно действительно нужно.",
+	},
+	"git.push-mirror": {
+		intent: "manual_only",
+		escalation: true,
+		reason: "git push --mirror может перезаписать или удалить ветки и теги на удалённом репозитории.",
+		hint: "Попросите пользователя выполнить зеркальную отправку самостоятельно, если она действительно нужна.",
+	},
+	"git.branch-force-delete": {
+		intent: "use_alternative",
+		escalation: true,
+		reason: "git branch -D удаляет ветку без проверки слияния.",
+		hint: "Используйте git branch -d для безопасного удаления слитой ветки.",
+	},
+	"git.stash-drop": {
+		intent: "use_alternative",
+		escalation: true,
+		reason: "git stash drop безвозвратно удаляет сохранённые изменения.",
+		hint: "Сначала проверьте содержимое через git stash list и git stash show.",
+	},
+	"git.stash-clear": {
+		intent: "manual_only",
+		escalation: true,
+		reason: "git stash clear безвозвратно удаляет ВСЕ сохранённые stash-записи.",
+		hint: "Попросите пользователя очистить stash самостоятельно, если это действительно нужно.",
+	},
+	"git.worktree-remove-force": {
+		intent: "use_alternative",
+		escalation: true,
+		reason: "git worktree remove --force может удалить незакоммиченные изменения в worktree.",
+		hint: "Уберите --force или сначала сохраните изменения через git stash.",
+	},
+	"git.alias-config": {
+		intent: "manual_only",
+		escalation: true,
+		reason: "git с переопределением alias через командную строку может скрывать произвольные команды.",
+		hint: "Выполните git без переопределения alias или попросите пользователя выполнить команду самостоятельно.",
+	},
+	"git.ssh-env": {
+		intent: "manual_only",
+		escalation: true,
+		reason: "git с переопределением SSH через окружение или конфигурацию может выполнить произвольную команду при сетевой операции.",
+		hint: "Выполните git без переопределений GIT_SSH/GIT_SSH_COMMAND/core.sshCommand.",
+	},
+} as const satisfies Record<string, { intent: StaticRuleIntent; escalation?: boolean; reason: string; hint?: string }>;
 
 export type StaticRuleId = keyof typeof STATIC_RULES;
 
 export interface StaticRuleViolation {
 	ruleId: StaticRuleId;
 	intent: StaticRuleIntent;
+	escalation?: boolean;
 	reason: string;
 	hint?: string;
 }
@@ -2251,44 +2340,302 @@ function cloneShellDirState(state: ShellDirState): ShellDirState {
 	return { cwd: state.cwd, stack: [...state.stack], old: state.old };
 }
 
+// Destructive git detection, adapted from cc-safety-net's rule catalog as escalations rather
+// than hard denies. Long options match the way git itself resolves them: any unambiguous
+// prefix of the canonical option, which is exactly what makes --force-with-lease NOT match
+// --force (the lease form is longer than the option it must prefix).
+function matchesGitLongOption(token: string, option: string): boolean {
+	const optionName = token.split("=", 1)[0] ?? token;
+	return optionName.length >= 4 && option.startsWith(optionName) && optionName.startsWith("--") && optionName.slice(2).length >= 2;
+}
+
+function splitAtDoubleDash(tokens: readonly string[]): { index: number; before: readonly string[]; after: readonly string[] } {
+	const index = tokens.indexOf("--");
+	if (index === -1) return { index, before: tokens, after: [] };
+	return { index, before: tokens.slice(0, index), after: tokens.slice(index + 1) };
+}
+
+// Every char of a single-dash cluster is treated as a candidate flag. Value-swallowing
+// short options can theoretically smuggle a letter (e.g. an attached -o argument containing
+// "f"), which fails closed into an extra confirmation — acceptable for an escalation.
+function gitShortFlags(tokens: readonly string[]): Set<string> {
+	const flags = new Set<string>();
+	for (const token of tokens) {
+		if (!token.startsWith("-") || token.startsWith("--") || token === "-") continue;
+		for (const char of token.slice(1)) flags.add(`-${char}`);
+	}
+	return flags;
+}
+
+const GIT_GLOBAL_OPTS_WITH_VALUE = new Set(["-c", "-C", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"]);
+
+function parseGitConfigKey(config: string | undefined): string | undefined {
+	if (!config) return undefined;
+	const separator = config.indexOf("=");
+	return (separator === -1 ? config : config.slice(0, separator)).trim().toLowerCase();
+}
+
+function parseGitInvocation(args: readonly string[]): { subcommand: string | undefined; rest: string[]; configKeys: string[] } {
+	const configKeys: string[] = [];
+	let index = 0;
+	while (index < args.length) {
+		const token = args[index];
+		if (token === "--") {
+			const next = args[index + 1];
+			return next && !next.startsWith("-")
+				? { subcommand: next, rest: args.slice(index + 2), configKeys }
+				: { subcommand: undefined, rest: args.slice(index + 1), configKeys };
+		}
+		if (!token.startsWith("-")) return { subcommand: token, rest: args.slice(index + 1), configKeys };
+		if (token === "-c" || token === "--config-env") {
+			const key = parseGitConfigKey(args[index + 1]);
+			if (key) configKeys.push(key);
+			index += 2;
+			continue;
+		}
+		if (token.startsWith("-c") && token.length > 2 && !token.startsWith("--")) {
+			const key = parseGitConfigKey(token.slice(2));
+			if (key) configKeys.push(key);
+			index += 1;
+			continue;
+		}
+		if (token.startsWith("--config-env=")) {
+			const key = parseGitConfigKey(token.slice("--config-env=".length));
+			if (key) configKeys.push(key);
+			index += 1;
+			continue;
+		}
+		index += GIT_GLOBAL_OPTS_WITH_VALUE.has(token) ? 2 : 1;
+	}
+	return { subcommand: undefined, rest: [], configKeys };
+}
+
+function firstGitPositional(tokens: readonly string[]): string | undefined {
+	return tokens.find((token) => !token.startsWith("-"));
+}
+
+const GIT_CHECKOUT_OPTS_WITH_VALUE = new Set(["-b", "-B", "--orphan", "--conflict", "--inter-hunk-context", "--pathspec-from-file", "--unified"]);
+
+function gitCheckoutPositionals(tokens: readonly string[]): string[] {
+	const positional: string[] = [];
+	for (let index = 0; index < tokens.length; index += 1) {
+		const token = tokens[index];
+		if (token === "--") break;
+		if (!token.startsWith("-")) {
+			positional.push(token);
+			continue;
+		}
+		if (GIT_CHECKOUT_OPTS_WITH_VALUE.has(token)) {
+			index += 1;
+			continue;
+		}
+		if (token === "-t" || token === "--track" || token === "--recurse-submodules") {
+			const next = tokens[index + 1];
+			const modes = token === "--recurse-submodules" ? ["checkout", "on-demand"] : ["direct", "inherit"];
+			if (next && !next.startsWith("-") && modes.includes(next)) index += 1;
+		}
+	}
+	return positional;
+}
+
+// Refnames cannot contain glob characters, so a glob-shaped operand is always a pathspec;
+// bare words like "main" stay unflagged because branch switching is the common case.
+function pathspecShaped(operand: string): boolean {
+	return operand === "." || operand === ".."
+		|| /^\.\.?[/\\]/.test(operand)
+		|| operand.startsWith("/")
+		|| operand.endsWith("/")
+		|| operand.startsWith(":")
+		|| /[*?[]/.test(operand);
+}
+
+function analyzeGitCheckout(rest: readonly string[]): StaticRuleViolation | null {
+	const { index: doubleDashIndex, before } = splitAtDoubleDash(rest);
+	if (before.some((token) => matchesGitLongOption(token, "--force")) || gitShortFlags(before).has("-f")) {
+		return violation("git.checkout-discard");
+	}
+	if (rest.some((token) => token === "-b" || token === "-B" || matchesGitLongOption(token, "--orphan"))) return null;
+	if (rest.some((token) => matchesGitLongOption(token, "--pathspec-from-file"))) return violation("git.checkout-discard");
+	if (doubleDashIndex !== -1) return violation("git.checkout-discard");
+	const positional = gitCheckoutPositionals(rest);
+	if (positional.length >= 2) return violation("git.checkout-discard");
+	const operand = positional[0];
+	if (operand === undefined) return null;
+	if (gitShortFlags(before).has("-d") || gitShortFlags(before).has("-t") || rest.some((token) => matchesGitLongOption(token, "--detach") || matchesGitLongOption(token, "--track"))) return null;
+	return pathspecShaped(operand) ? violation("git.checkout-discard") : null;
+}
+
+function analyzeGitRestore(rest: readonly string[]): StaticRuleViolation | null {
+	let hasPathspec = false;
+	let hasPatch = false;
+	let hasWorktree = true;
+	let locationExplicit = false;
+	const setLocation = (worktree?: boolean) => {
+		if (!locationExplicit) {
+			hasWorktree = false;
+			locationExplicit = true;
+		}
+		if (worktree !== undefined) hasWorktree = worktree;
+	};
+	for (let index = 0; index < rest.length; index += 1) {
+		const token = rest[index];
+		if (token === "--") {
+			hasPathspec ||= index + 1 < rest.length;
+			break;
+		}
+		if (token === "-h" || matchesGitLongOption(token, "--help")) return null;
+		if (matchesGitLongOption(token, "--staged")) {
+			setLocation();
+			continue;
+		}
+		if (matchesGitLongOption(token, "--worktree")) {
+			setLocation(true);
+			continue;
+		}
+		if (matchesGitLongOption(token, "--patch")) {
+			hasPatch = true;
+			continue;
+		}
+		if (matchesGitLongOption(token, "--pathspec-from-file")) {
+			hasPathspec = true;
+			if (!token.includes("=")) index += 1;
+			continue;
+		}
+		if (token === "--source" || token === "--conflict" || token === "--unified" || token === "--inter-hunk-context") {
+			index += 1;
+			continue;
+		}
+		if (token.startsWith("--")) continue;
+		if (!token.startsWith("-") || token === "-") {
+			hasPathspec = true;
+			continue;
+		}
+		for (let charIndex = 1; charIndex < token.length; charIndex += 1) {
+			const char = token.charAt(charIndex);
+			if (char === "S") setLocation();
+			else if (char === "W") setLocation(true);
+			else if (char === "p") hasPatch = true;
+			else if ((char === "s" || char === "U") && charIndex === token.length - 1) index += 1;
+		}
+	}
+	return (hasPathspec || hasPatch) && hasWorktree ? violation("git.restore-worktree") : null;
+}
+
+function analyzeGitPush(rest: readonly string[]): StaticRuleViolation | null {
+	const { before, after } = splitAtDoubleDash(rest);
+	const shortFlags = gitShortFlags(before);
+	if (before.some((token) => matchesGitLongOption(token, "--dry-run")) || shortFlags.has("-n")) return null;
+	if (before.some((token) => matchesGitLongOption(token, "--mirror"))) return violation("git.push-mirror");
+	const refspecs = [...before.filter((token) => token !== "" && !token.startsWith("-")), ...after];
+	if (before.some((token) => matchesGitLongOption(token, "--force")) || shortFlags.has("-f") || refspecs.some((token) => token.startsWith("+") || token.includes(":+"))) {
+		return violation("git.push-force");
+	}
+	if (before.some((token) => matchesGitLongOption(token, "--delete")) || shortFlags.has("-d") || refspecs.some((token) => token.length > 1 && token.startsWith(":"))) {
+		return violation("git.push-delete");
+	}
+	return null;
+}
+
+const GIT_NETWORK_SUBCOMMANDS = new Set(["clone", "fetch", "pull", "push", "ls-remote", "submodule"]);
+
+function isGitNetworkOperation(subcommand: string | undefined, rest: readonly string[]): boolean {
+	if (!subcommand) return false;
+	const name = subcommand.toLowerCase();
+	if (GIT_NETWORK_SUBCOMMANDS.has(name)) return true;
+	return name === "remote" && firstGitPositional(rest)?.toLowerCase() === "update";
+}
+
+function analyzeGitViolation(args: readonly string[], words: readonly string[]): StaticRuleViolation | null {
+	const { subcommand, rest, configKeys } = parseGitInvocation(args);
+	// Command-line aliases cannot be resolved statically without reimplementing git's
+	// expansion rules, so their mere presence escalates: agent use of -c alias.* is rare,
+	// and the cost of a false positive is one confirmation dialog.
+	if (configKeys.some((key) => key.startsWith("alias."))) return violation("git.alias-config");
+	const sshEnvOverride = words.some((word) => /^GIT_SSH(?:_COMMAND|_VARIANT)?=/.test(word)) || configKeys.includes("core.sshcommand");
+	if (sshEnvOverride && isGitNetworkOperation(subcommand, rest)) return violation("git.ssh-env");
+	if (!subcommand) return null;
+	switch (subcommand.toLowerCase()) {
+		case "reset": {
+			// Only tokens before `--` are options; after it they are pathspecs, so a file
+			// literally named `--hard` in `git reset -- --hard` must not read as a mode.
+			for (const token of splitAtDoubleDash(rest).before) {
+				if (matchesGitLongOption(token, "--hard")) return violation("git.reset-hard");
+				if (matchesGitLongOption(token, "--merge")) return violation("git.reset-merge");
+			}
+			return null;
+		}
+		case "clean": {
+			const { before } = splitAtDoubleDash(rest);
+			const shortFlags = gitShortFlags(before);
+			if (before.some((token) => matchesGitLongOption(token, "--dry-run")) || shortFlags.has("-n")) return null;
+			return before.some((token) => matchesGitLongOption(token, "--force")) || shortFlags.has("-f") ? violation("git.clean-force") : null;
+		}
+		case "checkout":
+			return analyzeGitCheckout(rest);
+		case "restore":
+			return analyzeGitRestore(rest);
+		case "push":
+			return analyzeGitPush(rest);
+		case "branch": {
+			const { before } = splitAtDoubleDash(rest);
+			const shortFlags = gitShortFlags(before);
+			const hasDelete = shortFlags.has("-d") || shortFlags.has("-D") || before.some((token) => matchesGitLongOption(token, "--delete"));
+			const hasForce = shortFlags.has("-f") || shortFlags.has("-D") || before.some((token) => matchesGitLongOption(token, "--force"));
+			return hasDelete && hasForce ? violation("git.branch-force-delete") : null;
+		}
+		case "stash": {
+			const action = firstGitPositional(rest)?.toLowerCase();
+			if (action === "drop") return violation("git.stash-drop");
+			if (action === "clear") return violation("git.stash-clear");
+			return null;
+		}
+		case "worktree": {
+			if (firstGitPositional(rest)?.toLowerCase() !== "remove") return null;
+			return rest.some((token) => matchesGitLongOption(token, "--force")) || gitShortFlags(rest).has("-f") ? violation("git.worktree-remove-force") : null;
+		}
+		default:
+			return null;
+	}
+}
+
 // Nested substitutions are re-analyzed from several checks below (the general walk, taint tracking,
 // piped-interpreter inspection); without memoization crafted nesting reparses the same inner text
 // once per check per level, i.e. 2^depth time. The cache is scoped to one top-level analysis.
 let shellAnalysisCache: Map<string, StaticRuleViolation | null> | null = null;
 
-function analyzeShellText(text: string, depth = 0, cwd?: string, suppressCredentialReads = false): StaticRuleViolation | null {
+function analyzeShellText(text: string, depth = 0, cwd?: string, suppressEscalations = false): StaticRuleViolation | null {
 	if (depth === 0) {
 		shellAnalysisCache = new Map();
 		try {
-			return analyzeShellTextMemoized(text, depth, cwd, suppressCredentialReads);
+			return analyzeShellTextMemoized(text, depth, cwd, suppressEscalations);
 		} finally {
 			shellAnalysisCache = null;
 		}
 	}
-	return analyzeShellTextMemoized(text, depth, cwd, suppressCredentialReads);
+	return analyzeShellTextMemoized(text, depth, cwd, suppressEscalations);
 }
 
-function analyzeShellTextMemoized(text: string, depth: number, cwd: string | undefined, suppressCredentialReads: boolean): StaticRuleViolation | null {
+function analyzeShellTextMemoized(text: string, depth: number, cwd: string | undefined, suppressEscalations: boolean): StaticRuleViolation | null {
 	const cache = shellAnalysisCache;
-	if (!cache) return analyzeShellTextUncached(text, depth, cwd, suppressCredentialReads);
-	const key = `${depth}\0${cwd ?? ""}\0${suppressCredentialReads ? "1" : "0"}\0${text}`;
+	if (!cache) return analyzeShellTextUncached(text, depth, cwd, suppressEscalations);
+	const key = `${depth}\0${cwd ?? ""}\0${suppressEscalations ? "1" : "0"}\0${text}`;
 	if (cache.has(key)) return cache.get(key) ?? null;
-	const result = analyzeShellTextUncached(text, depth, cwd, suppressCredentialReads);
+	const result = analyzeShellTextUncached(text, depth, cwd, suppressEscalations);
 	cache.set(key, result);
 	return result;
 }
 
-function analyzeShellTextUncached(text: string, depth: number, cwd?: string, suppressCredentialReads = false): StaticRuleViolation | null {
+function analyzeShellTextUncached(text: string, depth: number, cwd?: string, suppressEscalations = false): StaticRuleViolation | null {
 	if (!text.trim()) return null;
 	if (depth > 32) return violation("shell.depth-limit");
 	const scan = scanShellText(text);
 	const redirectionOnly = /^\s*<+\s*(\S+)\s*$/.exec(scan.outer);
-	if (!suppressCredentialReads && redirectionOnly && credentialTarget(redirectionOnly[1])) {
+	if (!suppressEscalations && redirectionOnly && credentialTarget(redirectionOnly[1])) {
 		return violation("shell.credential-read");
 	}
 	// shortcut: nested eval/-c scripts re-track cd from the session cwd, not the parent's tracked cwd
 	for (const nested of scan.nested) {
-		const nestedReason = analyzeShellText(nested, depth + 1, cwd, suppressCredentialReads);
+		const nestedReason = analyzeShellText(nested, depth + 1, cwd, suppressEscalations);
 		if (nestedReason) return nestedReason;
 	}
 
@@ -2396,7 +2743,7 @@ function analyzeShellTextUncached(text: string, depth: number, cwd?: string, sup
 			return violation("shell.network-command-substitution");
 		}
 		for (const splitString of info.splitStrings) {
-			const splitReason = analyzeShellText(splitString, depth + 1, cwd, suppressCredentialReads);
+			const splitReason = analyzeShellText(splitString, depth + 1, cwd, suppressEscalations);
 			if (splitReason) return splitReason;
 		}
 		if (info.name === "eval") {
@@ -2404,17 +2751,17 @@ function analyzeShellTextUncached(text: string, depth: number, cwd?: string, sup
 				return violation("shell.network-eval");
 			}
 			const evalArgs = info.args[0] === "--" ? info.args.slice(1) : info.args;
-			const evalReason = analyzeShellText(evalArgs.join(" "), depth + 1, cwd, suppressCredentialReads);
+			const evalReason = analyzeShellText(evalArgs.join(" "), depth + 1, cwd, suppressEscalations);
 			if (evalReason) return evalReason;
 		}
 		if (info.name === "script") {
 			const commandIndex = info.args.findIndex((arg) => arg === "-c" || arg === "--command");
 			const commandAssignment = info.args.find((arg) => arg.startsWith("--command="));
 			if (commandIndex >= 0 && info.args[commandIndex + 1]) {
-				const scriptReason = analyzeShellText(info.args[commandIndex + 1], depth + 1, cwd, suppressCredentialReads);
+				const scriptReason = analyzeShellText(info.args[commandIndex + 1], depth + 1, cwd, suppressEscalations);
 				if (scriptReason) return scriptReason;
 			} else if (commandAssignment) {
-				const scriptReason = analyzeShellText(commandAssignment.slice("--command=".length), depth + 1, cwd, suppressCredentialReads);
+				const scriptReason = analyzeShellText(commandAssignment.slice("--command=".length), depth + 1, cwd, suppressEscalations);
 				if (scriptReason) return scriptReason;
 			} else {
 				const positional: string[] = [];
@@ -2429,7 +2776,7 @@ function analyzeShellTextUncached(text: string, depth: number, cwd?: string, sup
 					positional.push(arg);
 				}
 				if (positional.length > 1) {
-					const scriptReason = analyzeShellText(positional.slice(1).join(" "), depth + 1, cwd, suppressCredentialReads);
+					const scriptReason = analyzeShellText(positional.slice(1).join(" "), depth + 1, cwd, suppressEscalations);
 					if (scriptReason) return scriptReason;
 				}
 			}
@@ -2437,7 +2784,7 @@ function analyzeShellTextUncached(text: string, depth: number, cwd?: string, sup
 		if (info.name === "trap") {
 			const trapped = info.args.find((arg) => !arg.startsWith("-"));
 			if (trapped) {
-				const trapReason = analyzeShellText(trapped, depth + 1, cwd, suppressCredentialReads);
+				const trapReason = analyzeShellText(trapped, depth + 1, cwd, suppressEscalations);
 				if (trapReason) return trapReason;
 			}
 		}
@@ -2455,7 +2802,7 @@ function analyzeShellTextUncached(text: string, depth: number, cwd?: string, sup
 						break;
 					}
 				}
-				const execReason = analyzeShellText(info.args.slice(argIndex + 1, endIndex).join(" "), depth + 1, dirState.cwd, suppressCredentialReads);
+				const execReason = analyzeShellText(info.args.slice(argIndex + 1, endIndex).join(" "), depth + 1, dirState.cwd, suppressEscalations);
 				if (execReason) return execReason;
 				argIndex = endIndex;
 			}
@@ -2470,27 +2817,27 @@ function analyzeShellTextUncached(text: string, depth: number, cwd?: string, sup
 		if (info.name === "rm" && destructiveRecursiveRm(info.args, dirState.cwd)) {
 			return violation("shell.destructive-delete");
 		}
-		if (command.redirectionTargets.some((target) => target.operator.startsWith(">") && securityGateWriteTarget(target.value, dirState.cwd))) {
+		if (!suppressEscalations && command.redirectionTargets.some((target) => target.operator.startsWith(">") && securityGateWriteTarget(target.value, dirState.cwd))) {
 			return violation("gate.config-write");
 		}
-		if (info.name === "tee" && info.args.some((arg) => !arg.startsWith("-") && securityGateWriteTarget(arg, dirState.cwd))) {
+		if (!suppressEscalations && info.name === "tee" && info.args.some((arg) => !arg.startsWith("-") && securityGateWriteTarget(arg, dirState.cwd))) {
 			return violation("gate.config-write");
 		}
-		if ((info.name === "cp" || info.name === "mv") && !info.name.startsWith("mv-")) {
+		if (!suppressEscalations && (info.name === "cp" || info.name === "mv") && !info.name.startsWith("mv-")) {
 			const operands = credentialArgs(info.name, info.args).filter((arg) => !arg.startsWith("-"));
 			const destination = operands[operands.length - 1];
 			if (destination && securityGateWriteTarget(destination, dirState.cwd)) return violation("gate.config-write");
 		}
-		if (info.name === "sed" && info.args.some((arg) => arg.startsWith("-i") || arg.startsWith("--in-place") || (arg.startsWith("-") && !arg.startsWith("--") && arg.includes("i")))) {
+		if (!suppressEscalations && info.name === "sed" && info.args.some((arg) => arg.startsWith("-i") || arg.startsWith("--in-place") || (arg.startsWith("-") && !arg.startsWith("--") && arg.includes("i")))) {
 			if (credentialArgs(info.name, info.args).some((arg) => securityGateWriteTarget(arg, dirState.cwd))) {
 				return violation("gate.config-write");
 			}
 		}
 		const inputTargets = command.redirectionTargets.filter((target) => target.operator.startsWith("<")).map((target) => target.value);
-		if (!suppressCredentialReads && inputTargets.some((word) => credentialTarget(word, dirState.cwd))) {
+		if (!suppressEscalations && inputTargets.some((word) => credentialTarget(word, dirState.cwd))) {
 			return violation("shell.credential-read");
 		}
-		if (!suppressCredentialReads && CREDENTIAL_READ_TOOLS.has(info.name) && credentialArgs(info.name, info.args).some((word) => credentialTarget(word, dirState.cwd))) {
+		if (!suppressEscalations && CREDENTIAL_READ_TOOLS.has(info.name) && credentialArgs(info.name, info.args).some((word) => credentialTarget(word, dirState.cwd))) {
 			return violation("shell.credential-read");
 		}
 		const pipedCredential = pipedCredentialInput(commands, infos, index, dirState.cwd, taintedVariables, taintedPaths);
@@ -2520,6 +2867,10 @@ function analyzeShellTextUncached(text: string, depth: number, cwd?: string, sup
 		}
 		if (!command.callParensAfter && ["shutdown", "reboot", "halt", "poweroff"].includes(info.name)) {
 			return violation("shell.power-control");
+		}
+		if (!suppressEscalations && info.name === "git") {
+			const gitViolation = analyzeGitViolation(info.args, command.words);
+			if (gitViolation) return gitViolation;
 		}
 		if ((info.name === "source" || info.name === ".") && hasNetworkSubstitution(info.args, scan, "procsub")) {
 			return violation("shell.network-process-substitution");
@@ -2568,21 +2919,21 @@ function analyzeShellTextUncached(text: string, depth: number, cwd?: string, sup
 				return violation("shell.network-stdin-shell");
 			}
 			for (const body of heredocBodies(command, scan)) {
-				const heredocReason = analyzeShellText(body, depth + 1, cwd, suppressCredentialReads);
+				const heredocReason = analyzeShellText(body, depth + 1, cwd, suppressEscalations);
 				if (heredocReason) return heredocReason;
 			}
 			for (const hereString of command.hereStrings) {
-				const hereStringReason = analyzeShellText(hereString, depth + 1, cwd, suppressCredentialReads);
+				const hereStringReason = analyzeShellText(hereString, depth + 1, cwd, suppressEscalations);
 				if (hereStringReason) return hereStringReason;
 			}
 			if (command.separatorBefore === "pipe" && index > 0) {
 				for (let sourceIndex = index - 1; sourceIndex >= 0 && commands[sourceIndex + 1].separatorBefore === "pipe"; sourceIndex -= 1) {
 					for (const body of heredocBodies(commands[sourceIndex], scan)) {
-						const heredocReason = analyzeShellText(body, depth + 1, cwd, suppressCredentialReads);
+						const heredocReason = analyzeShellText(body, depth + 1, cwd, suppressEscalations);
 						if (heredocReason) return heredocReason;
 					}
 					for (const candidate of pipedTextCandidates(infos[sourceIndex])) {
-						const pipedReason = analyzeShellText(candidate, depth + 1, cwd, suppressCredentialReads);
+						const pipedReason = analyzeShellText(candidate, depth + 1, cwd, suppressEscalations);
 						if (pipedReason) return pipedReason;
 					}
 				}
@@ -2595,7 +2946,7 @@ function analyzeShellTextUncached(text: string, depth: number, cwd?: string, sup
 			}
 			continue;
 		}
-		const nestedReason = analyzeShellText(expandCommandSubstitutionMarkers(commandText, scan), depth + 1, cwd, suppressCredentialReads);
+		const nestedReason = analyzeShellText(expandCommandSubstitutionMarkers(commandText, scan), depth + 1, cwd, suppressEscalations);
 		if (nestedReason) return nestedReason;
 	}
 	return null;
@@ -2619,19 +2970,19 @@ export function staticDeny(toolName: string, input: unknown, cwd?: string): Stat
 	if (toolName === "powershell" && powerShellDownloadCradle(texts.join("\n"))) {
 		return violation("shell.powershell-download-cradle");
 	}
-	let credentialReadViolation: StaticRuleViolation | null = null;
+	let escalationViolation: StaticRuleViolation | null = null;
 	for (const text of texts) {
 		const result = analyzeShellText(text, 0, cwd);
-		if (result?.ruleId !== "shell.credential-read") {
-			if (result) return result;
-			continue;
-		}
-		// Credential reads are confirmable, so they must not hide a later hard deny.
+		if (!result) continue;
+		if (!result.escalation) return result;
+		// Escalations are confirmable, so they must not hide a later hard deny. The
+		// suppressed re-run finds only hard violations because every escalation rule
+		// checks suppressEscalations before firing.
 		const hardViolation = analyzeShellText(text, 0, cwd, true);
 		if (hardViolation) return hardViolation;
-		credentialReadViolation ??= result;
+		escalationViolation ??= result;
 	}
-	return credentialReadViolation;
+	return escalationViolation;
 }
 
 export function textFromContent(content: unknown): string {

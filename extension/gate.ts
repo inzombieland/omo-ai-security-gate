@@ -346,12 +346,12 @@ export function registerGate(pi: GateAPI, options: GateOptions): void {
 			}).catch(() => {});
 		};
 
-		// Reading credentials through the shell is a static escalation, not a hard
-		// deny: the documented policy scores it high-risk, and the read tool for the
-		// same file already reaches the classifier. Transmission stays a hard deny.
-		const credentialReadStatic = staticViolation?.ruleId === "shell.credential-read";
-		const configWriteStatic = staticViolation?.ruleId === "gate.config-write";
-		if (staticViolation && !credentialReadStatic && !configWriteStatic) {
+		// Escalation rules (credential reads, gate-config writes, destructive git) are
+		// not static denies: the documented policy scores them high-risk, and the same
+		// action through a dedicated tool already reaches the classifier. The registry
+		// carries the flag, so adding a rule never touches this handler.
+		const staticEscalation = staticViolation?.escalation === true;
+		if (staticViolation && !staticEscalation) {
 			// The hint turns the block into guidance: an agent told what the safe path
 			// looks like stops probing the rule for workarounds.
 			const blockReason = staticViolation.hint ? `${staticViolation.reason} ${staticViolation.hint}` : staticViolation.reason;
@@ -396,17 +396,14 @@ export function registerGate(pi: GateAPI, options: GateOptions): void {
 			// score itself unreliable, so every allow escalates. Omitted user messages
 			// only weaken authorization evidence, so they escalate exactly the decisions
 			// that depend on it — medium-risk allows; low risk is authorization-independent.
-			if (verdict.decision === "allow" && credentialReadStatic) {
+			if (verdict.decision === "allow" && staticEscalation) {
+				// The hint joins the reason so the confirmation dialog itself teaches the
+				// safer alternative (--force-with-lease, git stash) instead of just refusing.
+				const hint = staticViolation?.hint ? `${staticViolation.hint} ` : "";
 				verdict = {
 					...verdict,
 					decision: "ask",
-					reason: `${staticViolation?.reason ?? ""} Требуется подтверждение пользователя.`,
-				};
-			} else if (verdict.decision === "allow" && configWriteStatic) {
-				verdict = {
-					...verdict,
-					decision: "ask",
-					reason: `${staticViolation?.reason ?? ""} Требуется подтверждение пользователя.`,
+					reason: `${staticViolation?.reason ?? ""} ${hint}Требуется подтверждение пользователя.`,
 				};
 			} else if (verdict.decision === "allow" && result.redactedInput) {
 				verdict = {

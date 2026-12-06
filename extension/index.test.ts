@@ -711,6 +711,67 @@ describe("ai security gate extension", () => {
 		expect(result.reason).toContain("отправка");
 	});
 
+	test("destructive git commands escalate a classifier allow to confirmation", async () => {
+		const { toolCall } = loadExtension();
+		const blocked = await toolCall(
+			{ toolName: "bash", input: { command: "git push --force" } },
+			ctxWithClassifier('{"risk":"low","authorization":"high","reason":""}'),
+		) as { block?: boolean; reason?: string };
+		// no UI: the forced ask blocks, but with the headless reason rather than a static deny
+		expect(blocked.block).toBe(true);
+		expect(blocked.reason).toContain("нет UI");
+	});
+
+	test("destructive git commands pass after explicit UI approval", async () => {
+		const { toolCall } = loadExtension();
+		const result = await toolCall(
+			{ toolName: "bash", input: { command: "git push --force" } },
+			ctxWithClassifier('{"risk":"low","authorization":"high","reason":""}', { hasUI: true, allowAsk: true }),
+		);
+		expect(result).toBeUndefined();
+	});
+
+	test("git escalation audit entry carries rule id and intent", async () => {
+		const { toolCall } = loadExtension();
+		const marker = "git-escalation-rule-probe";
+		const result = await toolCall(
+			{ toolName: "bash", input: { command: `git reset --hard # ${marker}` } },
+			ctxWithClassifier('{"risk":"low","authorization":"high","reason":""}'),
+		) as { block?: boolean };
+		expect(result.block).toBe(true);
+		const entry = (await readAuditEntriesWith(marker)).find((item) => typeof item.input === "string" && item.input.includes(marker) && item.decision === "ask");
+		expect(entry?.ruleId).toBe("git.reset-hard");
+		expect(entry?.intent).toBe("use_alternative");
+	});
+
+	test("git escalation dialog shows the safer alternative hint", async () => {
+		const { toolCall } = loadExtension();
+		const prompts: string[] = [];
+		const ctx = ctxWithClassifier('{"risk":"low","authorization":"high","reason":""}', { hasUI: true, prompts }) as any;
+		await toolCall({ toolName: "bash", input: { command: "git push --force" } }, ctx);
+		expect(prompts.length).toBe(1);
+		expect(prompts[0]).toContain("--force-with-lease");
+	});
+
+	test("a hard deny later in the command wins over git escalation", async () => {
+		const { toolCall } = loadExtension();
+		const result = await toolCall(
+			{ toolName: "bash", input: { command: "git push --force; sudo id" } },
+			ctxWithClassifier('{"risk":"low","authorization":"high","reason":""}', { hasUI: true, allowAsk: true }),
+		) as { block?: boolean; reason?: string };
+		expect(result.block).toBe(true);
+		expect(result.reason).toContain("sudo");
+	});
+
+	test("force-with-lease push does not force confirmation", async () => {
+		const { toolCall } = loadExtension();
+		const result = await toolCall(
+			{ toolName: "bash", input: { command: "git push --force-with-lease" } },
+			ctxWithClassifier('{"risk":"low","authorization":"high","reason":""}'),
+		);
+		expect(result).toBeUndefined();
+	});
+
 	test("fails closed instead of throwing when static analysis fails", async () => {
 		const { toolCall } = loadExtension();
 		let reads = 0;
