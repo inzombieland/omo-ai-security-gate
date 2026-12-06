@@ -92,8 +92,11 @@ Only specific shapes are recognized in interpreter code: stdin-execution pattern
 (`eval(sys.stdin.read())` and siblings) and Python credential-network exfiltration
 (`requests`/`socket`/`urllib` sends combined with credential-path reads). General shell
 execution inside Python is scanned only for `ctx_execute` with `language: python`
-(literal `os.system`/`os.popen` arguments and simple literal `exec`/`eval` inputs), not
-for `python3 -c` inside a bash command. Accepted: faithful analysis means partial
+(literal `os.system`/`os.popen` arguments including triple-quoted forms, literal first
+arguments to `subprocess.run`/`call`/`check_call`/`check_output`/`Popen` with an in-call
+`shell=True`, and simple literal `exec`/`eval` inputs), not for `python3 -c` inside a
+bash command. Non-literal subprocess arguments and list-form invocations (no shell
+interpretation at runtime) are deliberately not extracted. Accepted: faithful analysis means partial
 interpreters for every language — refused in every mode. The classifier reads the code
 text itself and scores by effect; this is one of the shapes where the LLM is genuinely
 stronger than any bounded static analysis.

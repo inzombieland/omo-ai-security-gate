@@ -602,10 +602,20 @@ function pythonShellExecutionSnippets(code: string, depth = 0, cache = new Map<n
 	if (cached) return cached;
 	const snippets: string[] = [];
 	const mask = pythonStringOrCommentMask(code);
-	const pattern = /\bos\.(?:system|popen)\s*\(\s*(["'])((?:\\.|[^\\])*?)\1/g;
-	for (const match of code.matchAll(pattern)) {
+	// Literal extraction via pythonStringLiteralAt covers triple-quoted and prefix forms
+	// uniformly. subprocess.* counts only with an in-call shell=True: without it the string
+	// is an executable name, not shell text; non-literal arguments stay unverifiable.
+	const executorCall = /\b(?:os\.(?:system|popen)|subprocess\.(?:run|call|check_call|check_output|Popen))\s*\(\s*/g;
+	for (const match of code.matchAll(executorCall)) {
 		if (mask[match.index]) continue;
-		snippets.push(match[2].replace(/\\(["'\\])/g, "$1"));
+		const literal = pythonStringLiteralAt(code, match.index + match[0].length);
+		if (!literal) continue;
+		if (match[0].includes("subprocess")) {
+			const tail = code.slice(literal.end, literal.end + 300);
+			const close = tail.indexOf(")");
+			if (!/\bshell\s*=\s*True\b/.test(close === -1 ? tail : tail.slice(0, close))) continue;
+		}
+		snippets.push(literal.value);
 	}
 	if (depth < 4) {
 		const assignments = pythonStringAssignments(code, mask);
@@ -1406,7 +1416,7 @@ function splitShellCommands(tokens: readonly ShellToken[]): ShellCommand[] {
 }
 
 const SHELL_CONTROL_WORDS = new Set(["if", "then", "elif", "else", "fi", "while", "until", "do", "done", "!", "{", "}"]);
-const COMMAND_WRAPPERS = new Set(["env", "xargs", "command", "exec", "nohup", "timeout", "nice", "time", "caffeinate", "stdbuf", "setsid", "watch", "builtin", "ionice", "busybox", "coproc", "flock"]);
+const COMMAND_WRAPPERS = new Set(["env", "xargs", "command", "exec", "nohup", "timeout", "nice", "time", "caffeinate", "stdbuf", "setsid", "watch", "builtin", "ionice", "busybox", "coproc", "flock", "sudo", "doas", "pkexec"]);
 const SHELL_NAMES = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish", "$shell", "${shell}"]);
 const INTERPRETER_NAME = /^(?:sh|bash|zsh|dash|ksh|fish|osascript|\$(?:shell|bash)|\$\{(?:shell|bash)(?::-[^}]*)?\}|python\d*(?:\.\d+)*|perl|ruby|node|php|source|\.)$/;
 const WRAPPER_VALUE_OPTIONS_BY_COMMAND = new Map<string, Set<string>>([
@@ -1420,6 +1430,9 @@ const WRAPPER_VALUE_OPTIONS_BY_COMMAND = new Map<string, Set<string>>([
 	["timeout", new Set(["-k", "--kill-after", "-s", "--signal"])],
 	["env", new Set(["-u", "--unset", "-C", "--chdir", "-S", "--split-string"])],
 	["flock", new Set(["-w", "--wait", "--timeout", "-E", "--conflict-exit-code", "--start", "--length"])],
+	["sudo", new Set(["-u", "--user", "-g", "--group", "-h", "--host", "-p", "--prompt", "-C", "--close-from", "-T", "--command-timeout", "-r", "--role", "-t", "--type", "-U", "--other-user", "-R", "--chroot", "-D", "--chdir"])],
+	["doas", new Set(["-u"])],
+	["pkexec", new Set(["-u", "--user"])],
 ]);
 
 function wrapperOptionConsumesValue(wrapper: string, word: string): boolean {
@@ -1546,22 +1559,35 @@ function skipWrapperArguments(words: readonly string[], start: number, wrapper: 
 	return index;
 }
 
-function shellCommandInfo(words: readonly string[]): { name: string; word: string; args: string[]; splitStrings: string[] } {
+function shellCommandInfo(words: readonly string[]): { name: string; word: string; args: string[]; splitStrings: string[]; privilege: boolean } {
 	let commandIndex = skipShellCommandPrefixes(words, 0);
 	const splitStrings: string[] = [];
-	if (commandIndex >= words.length) return { name: "", word: "", args: [], splitStrings };
+	if (commandIndex >= words.length) return { name: "", word: "", args: [], splitStrings, privilege: false };
 
+	// sudo/doas/pkexec peel like other transparent wrappers so the child command is analyzed
+	// on its own merits, but the peel is remembered: the privilege fallback hard-deny still
+	// applies when nothing worse surfaced. Purely informational forms stay exempt.
+	let privilege = false;
 	let name = commandBasename(words[commandIndex]);
 	for (let depth = 0; depth < words.length && COMMAND_WRAPPERS.has(name); depth += 1) {
 		chargeAnalysisBudget("wrapperPeels");
 		if (name === "command" && (words[commandIndex + 1] === "-v" || words[commandIndex + 1] === "-V")) {
-			return { name, word: words[commandIndex], args: words.slice(commandIndex + 1), splitStrings };
+			return { name, word: words[commandIndex], args: words.slice(commandIndex + 1), splitStrings, privilege };
 		}
-		commandIndex = skipShellCommandPrefixes(words, skipWrapperArguments(words, commandIndex + 1, name, splitStrings));
-		if (commandIndex >= words.length) return { name: "", word: "", args: [], splitStrings };
+		if (name === "sudo" || name === "doas" || name === "pkexec") {
+			const peelStart = commandIndex + 1;
+			const nextIndex = skipShellCommandPrefixes(words, skipWrapperArguments(words, peelStart, name, splitStrings));
+			const consumed = words.slice(peelStart, nextIndex);
+			const informational = nextIndex >= words.length && consumed.length > 0 && consumed.every((word) => word === "--help" || word === "--version");
+			if (!informational) privilege = true;
+			commandIndex = nextIndex;
+		} else {
+			commandIndex = skipShellCommandPrefixes(words, skipWrapperArguments(words, commandIndex + 1, name, splitStrings));
+		}
+		if (commandIndex >= words.length) return { name: "", word: "", args: [], splitStrings, privilege };
 		name = commandBasename(words[commandIndex]);
 	}
-	return { name, word: words[commandIndex], args: words.slice(commandIndex + 1), splitStrings };
+	return { name, word: words[commandIndex], args: words.slice(commandIndex + 1), splitStrings, privilege };
 }
 
 function expandRmTarget(target: string): string {
@@ -2124,6 +2150,10 @@ function shellReadsStdin(info: { name: string; args: string[] }, commandText: st
 			continue;
 		}
 		if (!endOfOptions && (arg.startsWith("-") || arg.startsWith("+"))) continue;
+		if (arg === "/dev/stdin" || arg === "/proc/self/fd/0") {
+			positionalParameters = true;
+			continue;
+		}
 		return false;
 	}
 	return true;
@@ -2744,12 +2774,40 @@ function analyzeShellTextUncached(text: string, depth: number, cwd?: string, sup
 	if (infos.some((info) => info.name === "curl" || info.name === "wget")) {
 		const executesPipedInput = infos.map((info) => interpreterExecutesPipedInput(info, 0, scan));
 		const downstreamPipedExecution = new Array<boolean>(commands.length + 1).fill(false);
+		// In real shell grammar a pipe after a compound closer (`}`, `fi`, `done`, `esac`) belongs
+		// to the whole compound, so every command inside it feeds the downstream interpreter.
+		// Scanned backward: a piped closer opens an interior region that stays piped until its
+		// opener keyword. shortcut: openers match only at word[0] and single-level nesting,
+		// upgrade to real compound parsing if exotic nested evasions show up in the wild.
+		const closers = new Set(["}", "fi", "done", "esac"]);
+		const openers = new Set(["{", "if", "while", "until", "for", "select", "case"]);
+		const interiorForced = new Array<boolean>(commands.length).fill(false);
+		let interior = 0;
 		for (let index = commands.length - 1; index >= 0; index -= 1) {
-			const partOfPipeline = commands[index].separatorBefore === "pipe" || insidePipedScope(commands[index]);
-			downstreamPipedExecution[index] = partOfPipeline && (executesPipedInput[index] || downstreamPipedExecution[index + 1]);
+			const command = commands[index];
+			const noise = command.words.length > 0 && command.words.every((word) => SHELL_CONTROL_WORDS.has(word));
+			if (interior > 0) {
+				downstreamPipedExecution[index] = true;
+				interiorForced[index] = true;
+			} else if (noise) {
+				downstreamPipedExecution[index] = downstreamPipedExecution[index + 1];
+			} else {
+				const partOfPipeline = command.separatorBefore === "pipe" || insidePipedScope(command);
+				downstreamPipedExecution[index] = partOfPipeline && (executesPipedInput[index] || downstreamPipedExecution[index + 1]);
+			}
+			if (noise && command.words.some((word) => closers.has(word))) {
+				if (downstreamPipedExecution[index]) interior += 1;
+			} else if (interior > 0 && openers.has(command.words[0])) {
+				interior -= 1;
+			}
 		}
 		for (let index = 0; index < commands.length; index += 1) {
-			if ((infos[index].name === "curl" || infos[index].name === "wget") && downstreamPipedExecution[index + 1]) {
+			if (infos[index].name !== "curl" && infos[index].name !== "wget") continue;
+			// Interior forcing marks commands inside a piped compound but says nothing about
+			// pipe continuity with preceding commands: a curl before the compound is not fed
+			// into it, so execution downstream only counts through real pipe connections.
+			const continuous = commands[index + 1]?.separatorBefore === "pipe" || insidePipedScope(commands[index]) || interiorForced[index];
+			if (continuous && downstreamPipedExecution[index + 1]) {
 				return violation("shell.network-pipe-execute");
 			}
 		}
@@ -2765,6 +2823,9 @@ function analyzeShellTextUncached(text: string, depth: number, cwd?: string, sup
 		chargeAnalysisBudget("segments");
 		const command = commands[index];
 		const info = infos[index];
+		// Escalations never weaken a privilege hard-deny: content running under sudo is not
+		// user-confirmable, so escalatable findings inside it must not surface as ask.
+		const escalateOff = suppressEscalations || info.privilege;
 		if (command.scopeId !== activeScopeId) {
 			dirStates.set(activeScopeId, dirState);
 			const stored = dirStates.get(command.scopeId);
@@ -2811,7 +2872,7 @@ function analyzeShellTextUncached(text: string, depth: number, cwd?: string, sup
 			return violation("shell.network-command-substitution");
 		}
 		for (const splitString of info.splitStrings) {
-			const splitReason = analyzeShellText(splitString, depth + 1, cwd, suppressEscalations);
+			const splitReason = analyzeShellText(splitString, depth + 1, cwd, escalateOff);
 			if (splitReason) return splitReason;
 		}
 		if (info.name === "eval") {
@@ -2819,17 +2880,17 @@ function analyzeShellTextUncached(text: string, depth: number, cwd?: string, sup
 				return violation("shell.network-eval");
 			}
 			const evalArgs = info.args[0] === "--" ? info.args.slice(1) : info.args;
-			const evalReason = analyzeShellText(evalArgs.join(" "), depth + 1, cwd, suppressEscalations);
+			const evalReason = analyzeShellText(evalArgs.join(" "), depth + 1, cwd, escalateOff);
 			if (evalReason) return evalReason;
 		}
 		if (info.name === "script") {
 			const commandIndex = info.args.findIndex((arg) => arg === "-c" || arg === "--command");
 			const commandAssignment = info.args.find((arg) => arg.startsWith("--command="));
 			if (commandIndex >= 0 && info.args[commandIndex + 1]) {
-				const scriptReason = analyzeShellText(info.args[commandIndex + 1], depth + 1, cwd, suppressEscalations);
+				const scriptReason = analyzeShellText(info.args[commandIndex + 1], depth + 1, cwd, escalateOff);
 				if (scriptReason) return scriptReason;
 			} else if (commandAssignment) {
-				const scriptReason = analyzeShellText(commandAssignment.slice("--command=".length), depth + 1, cwd, suppressEscalations);
+				const scriptReason = analyzeShellText(commandAssignment.slice("--command=".length), depth + 1, cwd, escalateOff);
 				if (scriptReason) return scriptReason;
 			} else {
 				const positional: string[] = [];
@@ -2844,7 +2905,7 @@ function analyzeShellTextUncached(text: string, depth: number, cwd?: string, sup
 					positional.push(arg);
 				}
 				if (positional.length > 1) {
-					const scriptReason = analyzeShellText(positional.slice(1).join(" "), depth + 1, cwd, suppressEscalations);
+					const scriptReason = analyzeShellText(positional.slice(1).join(" "), depth + 1, cwd, escalateOff);
 					if (scriptReason) return scriptReason;
 				}
 			}
@@ -2852,7 +2913,7 @@ function analyzeShellTextUncached(text: string, depth: number, cwd?: string, sup
 		if (info.name === "trap") {
 			const trapped = info.args.find((arg) => !arg.startsWith("-"));
 			if (trapped) {
-				const trapReason = analyzeShellText(trapped, depth + 1, cwd, suppressEscalations);
+				const trapReason = analyzeShellText(trapped, depth + 1, cwd, escalateOff);
 				if (trapReason) return trapReason;
 			}
 		}
@@ -2870,7 +2931,7 @@ function analyzeShellTextUncached(text: string, depth: number, cwd?: string, sup
 						break;
 					}
 				}
-				const execReason = analyzeShellText(info.args.slice(argIndex + 1, endIndex).join(" "), depth + 1, dirState.cwd, suppressEscalations);
+				const execReason = analyzeShellText(info.args.slice(argIndex + 1, endIndex).join(" "), depth + 1, dirState.cwd, escalateOff);
 				if (execReason) return execReason;
 				argIndex = endIndex;
 			}
@@ -2878,34 +2939,34 @@ function analyzeShellTextUncached(text: string, depth: number, cwd?: string, sup
 		if (info.name === "__omo_network_command__") {
 			return violation("shell.network-command-substitution");
 		}
-		if (info.name === "sudo" || info.name === "doas" || info.name === "su" || info.name === "pkexec") {
+		if (info.name === "su") {
 			const informational = info.args.length > 0 && info.args.every((arg) => arg === "--help" || arg === "--version");
 			if (!informational) return violation("shell.privilege-escalation");
 		}
 		if (info.name === "rm" && destructiveRecursiveRm(info.args, dirState.cwd)) {
 			return violation("shell.destructive-delete");
 		}
-		if (!suppressEscalations && command.redirectionTargets.some((target) => target.operator.startsWith(">") && securityGateWriteTarget(target.value, dirState.cwd))) {
+		if (!escalateOff && command.redirectionTargets.some((target) => target.operator.startsWith(">") && securityGateWriteTarget(target.value, dirState.cwd))) {
 			return violation("gate.config-write");
 		}
-		if (!suppressEscalations && info.name === "tee" && info.args.some((arg) => !arg.startsWith("-") && securityGateWriteTarget(arg, dirState.cwd))) {
+		if (!escalateOff && info.name === "tee" && info.args.some((arg) => !arg.startsWith("-") && securityGateWriteTarget(arg, dirState.cwd))) {
 			return violation("gate.config-write");
 		}
-		if (!suppressEscalations && (info.name === "cp" || info.name === "mv") && !info.name.startsWith("mv-")) {
+		if (!escalateOff && (info.name === "cp" || info.name === "mv") && !info.name.startsWith("mv-")) {
 			const operands = credentialArgs(info.name, info.args).filter((arg) => !arg.startsWith("-"));
 			const destination = operands[operands.length - 1];
 			if (destination && securityGateWriteTarget(destination, dirState.cwd)) return violation("gate.config-write");
 		}
-		if (!suppressEscalations && info.name === "sed" && info.args.some((arg) => arg.startsWith("-i") || arg.startsWith("--in-place") || (arg.startsWith("-") && !arg.startsWith("--") && arg.includes("i")))) {
+		if (!escalateOff && info.name === "sed" && info.args.some((arg) => arg.startsWith("-i") || arg.startsWith("--in-place") || (arg.startsWith("-") && !arg.startsWith("--") && arg.includes("i")))) {
 			if (credentialArgs(info.name, info.args).some((arg) => securityGateWriteTarget(arg, dirState.cwd))) {
 				return violation("gate.config-write");
 			}
 		}
 		const inputTargets = command.redirectionTargets.filter((target) => target.operator.startsWith("<")).map((target) => target.value);
-		if (!suppressEscalations && inputTargets.some((word) => credentialTarget(word, dirState.cwd))) {
+		if (!escalateOff && inputTargets.some((word) => credentialTarget(word, dirState.cwd))) {
 			return violation("shell.credential-read");
 		}
-		if (!suppressEscalations && CREDENTIAL_READ_TOOLS.has(info.name) && credentialArgs(info.name, info.args).some((word) => credentialTarget(word, dirState.cwd))) {
+		if (!escalateOff && CREDENTIAL_READ_TOOLS.has(info.name) && credentialArgs(info.name, info.args).some((word) => credentialTarget(word, dirState.cwd))) {
 			return violation("shell.credential-read");
 		}
 		const pipedCredential = pipedCredentialInput(commands, infos, index, dirState.cwd, taintedVariables, taintedPaths);
@@ -2936,7 +2997,7 @@ function analyzeShellTextUncached(text: string, depth: number, cwd?: string, sup
 		if (!command.callParensAfter && ["shutdown", "reboot", "halt", "poweroff"].includes(info.name)) {
 			return violation("shell.power-control");
 		}
-		if (!suppressEscalations && info.name === "git") {
+		if (!escalateOff && info.name === "git") {
 			const gitViolation = analyzeGitViolation(info.args, command.words);
 			if (gitViolation) return gitViolation;
 		}
@@ -2987,35 +3048,37 @@ function analyzeShellTextUncached(text: string, depth: number, cwd?: string, sup
 				return violation("shell.network-stdin-shell");
 			}
 			for (const body of heredocBodies(command, scan)) {
-				const heredocReason = analyzeShellText(body, depth + 1, cwd, suppressEscalations);
+				const heredocReason = analyzeShellText(body, depth + 1, cwd, escalateOff);
 				if (heredocReason) return heredocReason;
 			}
 			for (const hereString of command.hereStrings) {
-				const hereStringReason = analyzeShellText(hereString, depth + 1, cwd, suppressEscalations);
+				const hereStringReason = analyzeShellText(hereString, depth + 1, cwd, escalateOff);
 				if (hereStringReason) return hereStringReason;
 			}
 			if (command.separatorBefore === "pipe" && index > 0) {
 				for (let sourceIndex = index - 1; sourceIndex >= 0 && commands[sourceIndex + 1].separatorBefore === "pipe"; sourceIndex -= 1) {
 					for (const body of heredocBodies(commands[sourceIndex], scan)) {
-						const heredocReason = analyzeShellText(body, depth + 1, cwd, suppressEscalations);
+						const heredocReason = analyzeShellText(body, depth + 1, cwd, escalateOff);
 						if (heredocReason) return heredocReason;
 					}
 					for (const candidate of pipedTextCandidates(infos[sourceIndex])) {
-						const pipedReason = analyzeShellText(candidate, depth + 1, cwd, suppressEscalations);
+						const pipedReason = analyzeShellText(candidate, depth + 1, cwd, escalateOff);
 						if (pipedReason) return pipedReason;
 					}
 				}
 			}
 		}
-		if (!commandText) continue;
-		if (!isShellName(info.name)) {
-			if (hasNetworkSubstitution([commandText], scan, "cmdsub")) {
-				return violation("shell.network-command-substitution");
+		if (commandText) {
+			if (!isShellName(info.name)) {
+				if (hasNetworkSubstitution([commandText], scan, "cmdsub")) {
+					return violation("shell.network-command-substitution");
+				}
+			} else {
+				const nestedReason = analyzeShellText(expandCommandSubstitutionMarkers(commandText, scan), depth + 1, cwd, escalateOff);
+				if (nestedReason) return nestedReason;
 			}
-			continue;
 		}
-		const nestedReason = analyzeShellText(expandCommandSubstitutionMarkers(commandText, scan), depth + 1, cwd, suppressEscalations);
-		if (nestedReason) return nestedReason;
+		if (info.privilege) return violation("shell.privilege-escalation");
 	}
 	return null;
 }
