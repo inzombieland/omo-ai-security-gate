@@ -12,7 +12,8 @@ AI security classifier для [Oh My OpenAgent (OmO)](https://omo.dev/) и [Pi](
 нативные permission rules (preset + user rules)   ← только OmO/senpi
   → static hard-deny (без LLM): curl|bash, sudo, rm -rf /, отправка ключей в сеть, dd/mkfs
   → static escalation до ask (без LLM): чтение ключей и cloud credentials через shell,
-    destructive git (push --force, reset --hard, clean -f, checkout/restore с потерей изменений, …)
+    destructive git (push --force, reset --hard, clean -f, checkout/restore с потерей изменений, …),
+    превышение бюджета анализа (слишком сложная команда, которую нельзя проверить полностью)
     → AI classifier (маленькая быстрая модель): risk × authorization
       → детерминированная матрица решений: allow / ask / deny
         → audit JSONL

@@ -772,6 +772,51 @@ describe("ai security gate extension", () => {
 		expect(result).toBeUndefined();
 	});
 
+	test("over-budget commands escalate a classifier allow to confirmation", async () => {
+		const { toolCall } = loadExtension();
+		const command = Array(2000).fill("echo x").join("; ");
+		const blocked = await toolCall(
+			{ toolName: "bash", input: { command } },
+			ctxWithClassifier('{"risk":"low","authorization":"high","reason":""}'),
+		) as { block?: boolean; reason?: string };
+		expect(blocked.block).toBe(true);
+		expect(blocked.reason).toContain("нет UI");
+	});
+
+	test("analysis-limit escalation audit entry carries rule id and intent", async () => {
+		const { toolCall } = loadExtension();
+		const marker = "analysis-limit-rule-probe";
+		const command = `${Array(2000).fill("echo x").join("; ")} # ${marker}`;
+		const result = await toolCall(
+			{ toolName: "bash", input: { command } },
+			ctxWithClassifier('{"risk":"low","authorization":"high","reason":""}'),
+		) as { block?: boolean };
+		expect(result.block).toBe(true);
+		const entry = (await readAuditEntriesWith(marker)).find((item) => typeof item.input === "string" && item.input.includes(marker) && item.decision === "ask");
+		expect(entry?.ruleId).toBe("shell.analysis-limit");
+		expect(entry?.intent).toBe("use_alternative");
+	});
+
+	test("analysis-limit escalation dialog shows the split hint", async () => {
+		const { toolCall } = loadExtension();
+		const prompts: string[] = [];
+		const ctx = ctxWithClassifier('{"risk":"low","authorization":"high","reason":""}', { hasUI: true, prompts }) as any;
+		const command = Array(2000).fill("echo x").join("; ");
+		await toolCall({ toolName: "bash", input: { command } }, ctx);
+		expect(prompts.length).toBe(1);
+		expect(prompts[0].toLowerCase()).toContain("разбейте");
+	});
+
+	test("over-budget commands pass after explicit UI approval", async () => {
+		const { toolCall } = loadExtension();
+		const command = Array(2000).fill("echo x").join("; ");
+		const result = await toolCall(
+			{ toolName: "bash", input: { command } },
+			ctxWithClassifier('{"risk":"low","authorization":"high","reason":""}', { hasUI: true, allowAsk: true }),
+		);
+		expect(result).toBeUndefined();
+	});
+
 	test("fails closed instead of throwing when static analysis fails", async () => {
 		const { toolCall } = loadExtension();
 		let reads = 0;

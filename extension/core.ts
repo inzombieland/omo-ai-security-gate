@@ -1553,6 +1553,7 @@ function shellCommandInfo(words: readonly string[]): { name: string; word: strin
 
 	let name = commandBasename(words[commandIndex]);
 	for (let depth = 0; depth < words.length && COMMAND_WRAPPERS.has(name); depth += 1) {
+		chargeAnalysisBudget("wrapperPeels");
 		if (name === "command" && (words[commandIndex + 1] === "-v" || words[commandIndex + 1] === "-V")) {
 			return { name, word: words[commandIndex], args: words.slice(commandIndex + 1), splitStrings };
 		}
@@ -1698,6 +1699,12 @@ const STATIC_RULES = {
 		intent: "manual_only",
 		escalation: true,
 		reason: "Изменение конфигурации, кода или журнала аудита security gate.",
+	},
+	"shell.analysis-limit": {
+		intent: "use_alternative",
+		escalation: true,
+		reason: "Команда слишком сложна для полного статического анализа.",
+		hint: "Разбейте команду на несколько более простых частей и выполните их по очереди.",
 	},
 	"git.reset-hard": {
 		intent: "use_alternative",
@@ -2018,6 +2025,7 @@ function substitutionIndex(word: string, marker: "cmdsub" | "procsub"): number |
 }
 
 function normalizedShellPath(word: string, cwd?: string): string {
+	chargeAnalysisBudget("canonicalizations");
 	let value = word;
 	if (value.startsWith("file://")) value = value.slice("file://".length);
 	if (value.startsWith("@")) value = value.slice(1);
@@ -2038,10 +2046,13 @@ function networkArgUsesTaintedPath(word: string, taintedPaths: ReadonlySet<strin
 }
 
 function wordUsesTaintedVariable(word: string, variables: ReadonlySet<string>): boolean {
-	for (const name of variables) {
-		// Parameter expansions like ${K:-x} or ${K%%x} expand the variable just the same;
-		// only nested-brace forms fall outside this approximation.
-		if (new RegExp(`\\$(?:\\{${name}[^{}]*\\}|${name}(?![A-Za-z0-9_]))`).test(word)) return true;
+	if (variables.size === 0 || !word.includes("$")) return false;
+	// Parameter expansions like ${K:-x} or ${K%%x} expand the variable just the same;
+	// only nested-brace forms fall outside this approximation. Extracting references in one
+	// pass instead of compiling a regex per variable per word: the fan-out is adversarially
+	// multiplicative (tainted variables x words) and otherwise dominates analysis time.
+	for (const match of word.matchAll(/\$(?:\{([A-Za-z_]\w*)[^{}]*\}|([A-Za-z_]\w*))/g)) {
+		if (variables.has(match[1] ?? match[2] ?? "")) return true;
 	}
 	return false;
 }
@@ -2603,13 +2614,67 @@ function analyzeGitViolation(args: readonly string[], words: readonly string[]):
 // once per check per level, i.e. 2^depth time. The cache is scoped to one top-level analysis.
 let shellAnalysisCache: Map<string, StaticRuleViolation | null> | null = null;
 
+// One bounded work budget per top-level analysis, adopted from cc-safety-net's budget model:
+// instead of scattered per-feature limits, every repeated unit of analysis work charges a shared
+// counter and exceeding the cap aborts the analysis. The abort is never silent — it surfaces as
+// the shell.analysis-limit escalation, because a command too large to verify is destructive-class
+// information the user must see, not a hard deny (large legitimate commands exist). Depth stays a
+// separate hard deny: deep nesting is an obfuscation indicator, not bulk work. Caps are sized so
+// the worst bounded analysis takes tens of milliseconds; the multiplicative pipe scans they bound
+// otherwise cost seconds at 20k stages.
+const ANALYSIS_BUDGET_CAPS = {
+	segments: 1024,
+	derivedBytes: 512 * 1024,
+	substitutions: 2048,
+	wrapperPeels: 4096,
+	canonicalizations: 16384,
+} as const;
+
+type AnalysisBudgetKind = keyof typeof ANALYSIS_BUDGET_CAPS;
+
+class AnalysisBudgetExceeded extends Error {
+	readonly kind: AnalysisBudgetKind;
+	constructor(kind: AnalysisBudgetKind) {
+		super(kind);
+		this.kind = kind;
+	}
+}
+
+let activeAnalysisBudget: Map<AnalysisBudgetKind, number> | null = null;
+
+function chargeAnalysisBudget(kind: AnalysisBudgetKind, units = 1): void {
+	const budget = activeAnalysisBudget;
+	if (!budget) return;
+	const total = (budget.get(kind) ?? 0) + units;
+	budget.set(kind, total);
+	if (total > ANALYSIS_BUDGET_CAPS[kind]) throw new AnalysisBudgetExceeded(kind);
+}
+
+const ANALYSIS_LIMIT_DETAILS: Record<AnalysisBudgetKind, string> = {
+	segments: "превышен лимит сегментов команды",
+	derivedBytes: "превышен лимит объёма анализируемого текста",
+	substitutions: "превышен лимит вложенных подстановок",
+	wrapperPeels: "превышен лимит вложенных обёрток команды",
+	canonicalizations: "превышен лимит разрешений путей",
+};
+
+function analysisLimitViolation(kind: AnalysisBudgetKind): StaticRuleViolation {
+	const base = violation("shell.analysis-limit");
+	return { ...base, reason: `${base.reason.slice(0, -1)}: ${ANALYSIS_LIMIT_DETAILS[kind]}.` };
+}
+
 function analyzeShellText(text: string, depth = 0, cwd?: string, suppressEscalations = false): StaticRuleViolation | null {
 	if (depth === 0) {
 		shellAnalysisCache = new Map();
+		activeAnalysisBudget = new Map();
 		try {
 			return analyzeShellTextMemoized(text, depth, cwd, suppressEscalations);
+		} catch (error) {
+			if (error instanceof AnalysisBudgetExceeded) return analysisLimitViolation(error.kind);
+			throw error;
 		} finally {
 			shellAnalysisCache = null;
+			activeAnalysisBudget = null;
 		}
 	}
 	return analyzeShellTextMemoized(text, depth, cwd, suppressEscalations);
@@ -2628,7 +2693,9 @@ function analyzeShellTextMemoized(text: string, depth: number, cwd: string | und
 function analyzeShellTextUncached(text: string, depth: number, cwd?: string, suppressEscalations = false): StaticRuleViolation | null {
 	if (!text.trim()) return null;
 	if (depth > 32) return violation("shell.depth-limit");
+	chargeAnalysisBudget("derivedBytes", text.length);
 	const scan = scanShellText(text);
+	chargeAnalysisBudget("substitutions", scan.nested.length);
 	const redirectionOnly = /^\s*<+\s*(\S+)\s*$/.exec(scan.outer);
 	if (!suppressEscalations && redirectionOnly && credentialTarget(redirectionOnly[1])) {
 		return violation("shell.credential-read");
@@ -2695,6 +2762,7 @@ function analyzeShellTextUncached(text: string, depth: number, cwd?: string, sup
 	let activeScopeId = 0;
 	let dirState: ShellDirState = { cwd, stack: [] };
 	for (let index = 0; index < commands.length; index += 1) {
+		chargeAnalysisBudget("segments");
 		const command = commands[index];
 		const info = infos[index];
 		if (command.scopeId !== activeScopeId) {
@@ -2977,10 +3045,18 @@ export function staticDeny(toolName: string, input: unknown, cwd?: string): Stat
 		if (!result.escalation) return result;
 		// Escalations are confirmable, so they must not hide a later hard deny. The
 		// suppressed re-run finds only hard violations because every escalation rule
-		// checks suppressEscalations before firing.
-		const hardViolation = analyzeShellText(text, 0, cwd, true);
-		if (hardViolation) return hardViolation;
-		escalationViolation ??= result;
+		// checks suppressEscalations before firing. After a budget abort the re-run is
+		// skipped as provably redundant: escalations did not fire before the abortion point
+		// (or the first run would have ended there), so the suppressed scan repeats the same
+		// work and dies at the same counter, while hard violations beyond the abortion point
+		// are unknowable either way.
+		if (result.ruleId !== "shell.analysis-limit") {
+			const hardViolation = analyzeShellText(text, 0, cwd, true);
+			if (hardViolation) return hardViolation;
+		}
+		// An incomplete analysis outranks any specific escalation: the specific one names a
+		// verified problem, while the budget abort means attack surface nobody verified at all.
+		if (!escalationViolation || result.ruleId === "shell.analysis-limit") escalationViolation = result;
 	}
 	return escalationViolation;
 }
