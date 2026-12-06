@@ -4000,7 +4000,7 @@ function redactAggressivePem(text: string, state: PemRedactionState): string {
 }
 
 const AWS_KEY_PATTERN = /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/g;
-const COMMON_TOKEN_PATTERN = /\b(?:gh[pousr]_[a-z0-9]{8,}|github_pat_[a-z0-9_]{8,}|hf_[a-z0-9]{8,}|npm_[a-z0-9]{8,}|AIza[a-z0-9_-]{20,}|sk-proj-[a-z0-9_-]{8,}|sk-ant-[a-z0-9_-]{8,}|sk_(?:live|test)_[a-z0-9]{8,}|sk-[a-z0-9_-]{20,}|xox[bapors]-[a-z0-9-]{8,}|glpat-[a-z0-9_-]{8,})\b/gi;
+const COMMON_TOKEN_PATTERN = /\b(?:gh[pousr]_[a-z0-9]{8,}|github_pat_[a-z0-9_]{8,}|hf_[a-z0-9]{8,}|npm_[a-z0-9]{8,}|pypi-[a-z0-9_-]{20,}|AIza[a-z0-9_-]{20,}|sk-proj-[a-z0-9_-]{8,}|sk-ant-[a-z0-9_-]{8,}|[rs]k_(?:live|test)_[a-z0-9]{8,}|sk-[a-z0-9_-]{20,}|gsk_[a-z0-9]{52,}|xai-[a-z0-9_-]{80,}|pplx-[a-z0-9_-]{20,}|xox[abepors]-[a-z0-9-]{8,}|glpat-[a-z0-9_-]{8,})\b/gi;
 const JWT_PATTERN = /\beyJ[a-z0-9_-]{5,}\.[a-z0-9_-]{8,}\.[a-z0-9_-]{8,}\b/gi;
 const KNOWN_TOKEN_PATTERNS = [AWS_KEY_PATTERN, COMMON_TOKEN_PATTERN, JWT_PATTERN];
 

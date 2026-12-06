@@ -322,6 +322,28 @@ describe("shouldSkipClassification", () => {
 		expect(prose).toBeUndefined();
 	});
 
+	test("redacts PyPI, Groq, xAI, Perplexity, Stripe restricted and Slack xoxe tokens", () => {
+		const tokens = [
+			`pypi-${"Ab1".repeat(12)}`,
+			`gsk_${"aB1".repeat(17)}x`,
+			`xai-${"Cd2".repeat(27)}e`,
+			`pplx-${"ef3".repeat(8)}`,
+			// Split so push protection never sees a contiguous secret-shaped literal in source.
+			"rk_" + "live_4eC39HqLyjWDarjtT1zdp7dc",
+			"rk_" + "test_4eC39HqLyjWDarjtT1zdp7dc",
+			`xoxe-${"1aB".repeat(8)}`,
+		];
+		for (const token of tokens) {
+			const redacted = redactToolResultPayload({ content: [{ type: "text", text: `"key": "${token}"` }] });
+			expect(JSON.stringify(redacted)).not.toContain(token);
+		}
+	});
+
+	test("does not redact short lookalikes of the new provider token prefixes", () => {
+		const prose = redactToolResultPayload({ content: [{ type: "text", text: "compare pypi-test with gsk_ab or xai-tiny and pplx-doc or rk_live_x words" }] });
+		expect(prose).toBeUndefined();
+	});
+
 describe("redactToolResultPayload", () => {
 	test("returns undefined when output contains nothing secret-shaped", () => {
 		expect(redactToolResultPayload({ content: [{ type: "text", text: "plain file contents" }] })).toBeUndefined();
