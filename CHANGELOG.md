@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- Pipe-separated lowercase enum-alternation notation is no longer treated as a secret-shaped value under sensitive keys: the lowercase-slug exemption in the redaction heuristic now includes pipe alongside dot, underscore and dash as a separator. The false positive was evidenced in production rather than constructed: the classifier output schema documented inside the gate's own system prompt (`"authorization":"high|medium|low|unknown"`) tripped output redaction whenever a session read `core.ts` — for example while reviewing the gate's own codebase — and the resulting redacted-input flag then escalated follow-on tool calls carrying that content to manual confirmation. Machine tokens are unaffected: pipe-containing values with digits or mixed case still redact, since the exemption covers only pure lowercase words.
+
 ### Added
 
 - Traversal limits for tool input and output structures, adapted from cc-safety-net's tool-input hardening: recursive walks now share a budget (depth 64, 10k nodes, 10k keys, 1 MB per string and 4 MB aggregate for inputs) instead of recursing unboundedly. Input that cannot be fully verified fails closed — `shouldSkipClassification` sends it to the classifier rather than waving it through — and over-deep tool output is truncated in place with a `[truncated]` marker instead of crashing the redaction pass into the withhold-everything path, which preserves the no-secret-leak invariant without the stack-overflow recovery cost. String-byte caps deliberately apply only to inputs: megabyte file contents are legitimate tool output. Proxy/getter/prototype hardening from the same source was evaluated and skipped: host inputs arrive as JSON-parsed data where those shapes cannot occur.

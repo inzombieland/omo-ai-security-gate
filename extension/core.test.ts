@@ -529,6 +529,25 @@ abc123def456
 		expect(JSON.stringify(redactToolResultPayload({ structuredContent: { password: "hunter2hunter2" } })?.structuredContent)).toContain("<redacted>");
 	});
 
+	test("does not redact pipe-separated lowercase enum notation under sensitive keys", () => {
+		// Evidenced false positive: the classifier output schema documented inside the system
+		// prompt ("authorization":"high|medium|low|unknown") tripped redaction whenever a session
+		// read core.ts, and the redacted flag then escalated later compress calls to confirmation.
+		const schema = '{"risk":"low|medium|high|critical","authorization":"high|medium|low|unknown","reason":"user-facing reason in Russian"}';
+		expect(redactToolResultPayload({ content: [{ type: "text", text: schema }] })).toBeUndefined();
+		expect(redactToolResultPayload({ structuredContent: { authorization: "high|medium|low|unknown" } })).toBeUndefined();
+		const audit = sanitizeAuditValue({ token: "read|write|admin" }, Number.MAX_SAFE_INTEGER);
+		expect(audit).toContain("read|write|admin");
+	});
+
+	test("still redacts pipe-containing values with digits or mixed case under sensitive keys", () => {
+		for (const text of ['{"authorization":"xK9|mP2qr|zz"}', '{"token":"abc123|def456"}']) {
+			const result = redactToolResultPayload({ content: [{ type: "text", text }] }) as { content: { text: string }[] } | undefined;
+			expect(result).toBeDefined();
+			expect(result!.content[0].text).toContain("<redacted>");
+		}
+	});
+
 	test("numeric password redaction preserves valid JSON", () => {
 		for (const text of ['{"password":123456}', '{"password":-123456}', '{"password":1e6}', '{"password":-1.25e+7}']) {
 			const result = redactToolResultPayload({

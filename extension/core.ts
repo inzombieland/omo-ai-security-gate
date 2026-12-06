@@ -3341,8 +3341,10 @@ function looksLikeSecretValue(value: string): boolean {
 	// not numbers — numbers never reach this check through the sensitive-key gate.
 	if (/^\d{6,}$/.test(value)) return true;
 	if (value.length < 8) return false;
-	// lowercase slugs are identifiers, not secrets: app-tls-cert, your-api-key-here
-	if (/^[a-z]+([._-][a-z]+)+$/.test(value)) return false;
+	// lowercase slugs are identifiers, not secrets: app-tls-cert, your-api-key-here;
+	// pipe joins the separators because enum-alternation notation like
+	// "high|medium|low|unknown" is the same class of lowercase prose, not a credential
+	if (/^[a-z]+([._|-][a-z]+)+$/.test(value)) return false;
 	const hasLetter = /[a-z]/i.test(value);
 	const hasDigit = /\d/.test(value);
 	// whitespace does not count as a symbol: lowercase prose phrases like
