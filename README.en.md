@@ -6,6 +6,13 @@ AI security classifier for [Oh My OpenAgent (OmO)](https://omo.dev/) and [Pi](ht
 
 One policy and two adapters, selected by a single entry point: no changes to an existing OmO installation are required. Verified by tests against senpi API `2026.11.24` and pi (`@earendil-works/pi-coding-agent`) `1.8.0`. An unknown host API causes an explicit load error.
 
+## Goals
+
+- **Approve about 99% of checked actions** and reduce the number of manual confirmation requests. Frequent false confirmations train users to click "allow" without reading — which destroys the value of the confirmation mechanism itself, so low friction here is a security requirement, not a convenience.
+- **Verify the risk** of file deletion, data exfiltration, untrusted code execution, and security-settings changes.
+
+Both sides are measurable: the decision distribution, its sources, and the `ruleId` of static rules are recorded in the audit log (`security-classifier.log`) — it shows what exactly creates confirmations and where to draw calibration data from.
+
 ## How it works
 
 ```
