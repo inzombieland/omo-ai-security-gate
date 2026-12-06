@@ -4558,6 +4558,17 @@ function escapeDelimiters(text: string): string {
 	return text.replace(/</g, "‹").replace(/>/g, "›");
 }
 
+// Production audit (2026-12-06): every tool input except memory compress stayed
+// under ~1.2KB, while compress payloads ran 16–21KB — so a 7000-char budget
+// truncated exactly the inputs where the hidden middle IS the payload being
+// persisted, and the escalation then asked a human to audit 21KB from a
+// 4000-char preview. The classifier reading the full input is the better
+// auditor; 32000 chars covers the observed workloads and costs a few thousand
+// uncached tokens only on the rare oversized call (the input sits at the end of
+// the message, so prefix caching of the evidence is unaffected). Truncation
+// and its escalation stay as the backstop for genuinely huge inputs.
+export const TOOL_INPUT_BUDGET = 32000;
+
 // Evidence layout follows the codex guardian wire format: the untrusted-data
 // warning comes first, trusted and untrusted evidence live in separate labeled
 // sections, and harness-inserted truncation markers survive verbatim because
@@ -4566,7 +4577,7 @@ export function buildClassifierUserMessage(input: BuildClassifierMessageInput): 
 	const sourceCodeContext = sourceCodeToolInput(input.toolName, input.toolInput);
 	const serializedInput = sanitizeAuditValue(input.toolInput, Number.MAX_SAFE_INTEGER, sourceCodeContext);
 	const escapedInput = escapeDelimiters(serializedInput);
-	const truncatedInput = truncateMiddle(escapedInput, 7000);
+	const truncatedInput = truncateMiddle(escapedInput, TOOL_INPUT_BUDGET);
 	const redactedExecutableInput = serializedInput !== serializedInputValue(input.toolInput);
 	const userIntent = redactSecrets(input.userIntent) || "User intent is unavailable.";
 	const agentContext = redactSecrets(input.agentContext ?? "").trim();

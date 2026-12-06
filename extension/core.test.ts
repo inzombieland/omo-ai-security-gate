@@ -14,6 +14,7 @@ import {
 	shouldSkipClassification,
 	staticDeny,
 	summarizeToolForClassifier,
+	TOOL_INPUT_BUDGET,
 	truncateMiddle,
 	type StaticRuleId,
 	type StaticRuleIntent,
@@ -3028,16 +3029,33 @@ describe("buildClassifierUserMessage", () => {
 		expect(forged.userIntent).toContain("‹/USER_INTENT›");
 	});
 
+	test("does not truncate memory-compress-sized input at the production budget", () => {
+		// Production audit 2026-12-06: compress payloads run 16–21KB, everything else
+		// stays under ~1.2KB. The budget must cover them — the classifier auditing the
+		// full payload beats a human skimming a 4000-char confirmation preview.
+		const { text: message, truncated } = buildClassifierUserMessage({
+			userIntent: "user: проверь",
+			cwd: "/tmp/project",
+			toolName: "compress",
+			toolInput: { content: `HEAD${"x".repeat(21000)}TAIL` },
+		});
+
+		expect(truncated).toBe(false);
+		expect(message).toContain("HEAD");
+		expect(message).toContain("TAIL");
+		expect(message).not.toContain('<truncated omitted_chars="');
+	});
+
 	test("truncates oversized tool input keeping both ends visible with a harness marker", () => {
 		const { text: message, truncated } = buildClassifierUserMessage({
 			userIntent: "user: проверь",
 			cwd: "/tmp/project",
 			toolName: "write",
-			toolInput: { path: "x.txt", content: `HEAD${"x".repeat(20000)}TAIL` },
+			toolInput: { path: "x.txt", content: `HEAD${"x".repeat(TOOL_INPUT_BUDGET)}TAIL` },
 		});
 
 		expect(truncated).toBe(true);
-		expect(message.length).toBeLessThan(12000);
+		expect(message.length).toBeLessThan(TOOL_INPUT_BUDGET + 5000);
 		expect(message).toContain('<truncated omitted_chars="');
 		expect(message).toContain("HEAD");
 		expect(message).toContain("TAIL");

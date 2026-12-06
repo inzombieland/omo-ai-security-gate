@@ -4,7 +4,7 @@ import { chmodSync, closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, s
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { INTENT_EVIDENCE_BUDGET } from "./core.ts";
+import { INTENT_EVIDENCE_BUDGET, TOOL_INPUT_BUDGET } from "./core.ts";
 import extensionFactory from "./index.ts";
 
 const auditLogPath = join(mkdtempSync(join(tmpdir(), "omo-gate-audit-")), "audit.jsonl");
@@ -1150,7 +1150,7 @@ describe("ai security gate extension", () => {
 	test("forces ask on large write inputs because the middle is invisible to the classifier", async () => {
 		const { toolCall } = loadExtension();
 		const result = await toolCall(
-			{ toolName: "write", input: { path: "big.txt", content: `HEAD${"x".repeat(20000)}TAIL` } },
+			{ toolName: "write", input: { path: "big.txt", content: `HEAD${"x".repeat(TOOL_INPUT_BUDGET + 10000)}TAIL` } },
 			ctxWithClassifier('{"risk":"low","authorization":"high","reason":""}'),
 		) as { block?: boolean; reason?: string };
 		expect(result.block).toBe(true);
@@ -1163,7 +1163,7 @@ describe("ai security gate extension", () => {
 		const payload = "rm -rf /Users/ildar/Documents";
 		await toolCall(
 			{ toolName: "write", input: { path: "big.sh", content: `${"x".repeat(10000)}${payload}${"y".repeat(10000)}` } },
-			ctxWithClassifier('{"risk":"low","authorization":"high","reason":""}', { hasUI: true, prompts }),
+			ctxWithClassifier('{"risk":"high","authorization":"high","reason":""}', { hasUI: true, prompts }),
 		);
 		expect(prompts.length).toBe(1);
 		expect(prompts[0]).toContain(payload);
@@ -1174,7 +1174,7 @@ describe("ai security gate extension", () => {
 		const prompts: string[] = [];
 		await toolCall(
 			{ toolName: "write", input: { path: "big.sh", content: `line1\nline2 ${"x".repeat(10000)}\nline3` } },
-			ctxWithClassifier('{"risk":"low","authorization":"high","reason":""}', { hasUI: true, prompts }),
+			ctxWithClassifier('{"risk":"high","authorization":"high","reason":""}', { hasUI: true, prompts }),
 		);
 		expect(prompts.length).toBe(1);
 		expect(prompts[0]).toContain("line1\nline2");
@@ -1185,7 +1185,7 @@ describe("ai security gate extension", () => {
 	test("still forces ask on oversized executable commands even when the classifier scores low risk", async () => {
 		const { toolCall } = loadExtension();
 		const result = await toolCall(
-			{ toolName: "bash", input: { command: `echo ${"x".repeat(20000)}` } },
+			{ toolName: "bash", input: { command: `echo ${"x".repeat(TOOL_INPUT_BUDGET + 10000)}` } },
 			ctxWithClassifier('{"risk":"low","authorization":"high","reason":""}'),
 		) as { block?: boolean; reason?: string };
 		expect(result.block).toBe(true);
@@ -1250,7 +1250,7 @@ describe("ai security gate extension", () => {
 		const { toolCall } = loadExtension();
 		const truncatedMarker = "audit-truncated-flag-probe";
 		await toolCall(
-			{ toolName: "bash", input: { command: `echo ${"x".repeat(20000)} ${truncatedMarker}` } },
+			{ toolName: "bash", input: { command: `echo ${"x".repeat(TOOL_INPUT_BUDGET + 10000)} ${truncatedMarker}` } },
 			ctxWithClassifier('{"risk":"low","authorization":"high","reason":""}'),
 		);
 		const truncatedEntry = (await readAuditEntriesWith(truncatedMarker)).find((item) => typeof item.input === "string" && item.input.includes(truncatedMarker));
@@ -1347,7 +1347,7 @@ describe("ai security gate extension", () => {
 		const command = `echo ${"x".repeat(3500)} && ${middle} && echo ${"y".repeat(3500)}`;
 		await toolCall(
 			{ toolName: "bash", input: { command } },
-			ctxWithClassifier('{"risk":"low","authorization":"high","reason":""}', { hasUI: true, prompts }),
+			ctxWithClassifier('{"risk":"high","authorization":"high","reason":""}', { hasUI: true, prompts }),
 		);
 		expect(prompts.length).toBe(1);
 		expect(prompts[0]).toContain(middle);
