@@ -106,8 +106,8 @@ regardless of how the triggering input is constructed:
   privileged commands themselves. The wrappers are peeled transparently so the child
   command is analyzed on its own merits first: a child hard violation surfaces with its
   own rule, and escalations inside privileged content never degrade the deny into an ask.
-- **Catastrophic deletion** — recursive force deletion of root or home, including
-  `cd`-tracked relative forms — hard deny with a scope-down hint.
+- **Catastrophic deletion** — recursive force deletion of root, system directories
+  or home, including `cd`-tracked relative forms — hard deny with a scope-down hint.
 - **Disk damage and power control** — `dd`/`mkfs`-class operations, shutdown/reboot —
   hard deny.
 - **Gate tampering** — writes to the gate's own configuration, installed code, or audit

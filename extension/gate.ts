@@ -201,7 +201,9 @@ export function registerGate(pi: GateAPI, options: GateOptions): void {
 	}
 
 	async function evidenceChangedSince(ctx: any, evidence: { userIntent: string; agentContext: string }, version: string | undefined): Promise<boolean> {
-		if (!version || sessionHistoryVersion(ctx.sessionManager) === version) return false;
+		// Without a version api the branch must be re-read every time: skipping the
+		// comparison entirely would disable stale-evidence detection on such hosts.
+		if (version && sessionHistoryVersion(ctx.sessionManager) === version) return false;
 		try {
 			const current = extractConversationEvidence(await readBranchEntries(ctx), INTENT_EVIDENCE_BUDGET, options.matcherFor(ctx));
 			return current.userIntent !== evidence.userIntent || current.agentContext !== evidence.agentContext;

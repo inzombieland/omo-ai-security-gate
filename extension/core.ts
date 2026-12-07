@@ -373,6 +373,16 @@ function wildcardInsertions(regexSource: string): number {
 
 const GLOB_WILDCARD_INSERTION_CAP = 4;
 
+// Alternations multiply the same way: overlapping brace alternatives like
+// `{?,??}` compile to `(?:.|..)` with no wildcard insertion at all, so a chain
+// of them backtracks exponentially in the group count on failing matches.
+// Worst case at the cap is 2^8 paths per position — milliseconds, not hours.
+function alternationCount(regexSource: string): number {
+	return (regexSource.match(/\|/g) ?? []).length;
+}
+
+const GLOB_ALTERNATION_CAP = 8;
+
 function globCanMatchSensitiveFiles(pattern: string, authPath?: string): boolean {
 	const finalComponent = globFinalComponent(pattern);
 	// Malformed structure or a directory-shaped trailing slash: assume the worst.
@@ -386,6 +396,7 @@ function globCanMatchSensitiveFiles(pattern: string, authPath?: string): boolean
 	const componentSource = component.source;
 	const flatSource = flat.source;
 	if (wildcardInsertions(componentSource) > GLOB_WILDCARD_INSERTION_CAP || wildcardInsertions(flatSource) > GLOB_WILDCARD_INSERTION_CAP) return true;
+	if (alternationCount(componentSource) > GLOB_ALTERNATION_CAP || alternationCount(flatSource) > GLOB_ALTERNATION_CAP) return true;
 	let componentRegex: RegExp;
 	let flatRegex: RegExp;
 	try {
@@ -1637,12 +1648,14 @@ function samePath(left: string, right: string): boolean {
 
 function dangerousRmPath(path: string): boolean {
 	const homePath = resolve(homedir());
-	const systemPaths = ["/", "/*", "/users", "/users/*", "/home", "/home/*", "/etc", "/etc/*", "/usr", "/usr/*", "/private/etc", "/private/etc/*", "/var", "/var/*", "/library", "/library/*", "/applications", "/applications/*"];
+	const systemPaths = ["/", "/*", "/users", "/users/*", "/home", "/home/*", "/etc", "/etc/*", "/usr", "/usr/*", "/private/etc", "/private/etc/*", "/var", "/var/*", "/library", "/library/*", "/applications", "/applications/*", "/bin", "/bin/*", "/sbin", "/sbin/*", "/lib", "/lib/*", "/lib64", "/lib64/*", "/boot", "/boot/*", "/opt", "/opt/*", "/system", "/system/*", "/private/var", "/private/var/*"];
 	return systemPaths.some((systemPath) => samePath(path, systemPath))
 		|| samePath(path, homePath)
 		|| samePath(path, `${homePath}/*`)
 		|| samePath(path, `${homePath}/.*`)
 		|| samePath(path, `${homePath}/documents`)
+		|| samePath(path, `${homePath}/desktop`)
+		|| samePath(path, `${homePath}/downloads`)
 		|| samePath(path, `${homePath}/library`);
 }
 
@@ -1934,12 +1947,23 @@ function credentialTarget(word: string, cwd?: string): boolean {
 	if (normalized.includes(".gnupg/private-keys-v1.d/") || normalized.includes(".gnupg/secring.gpg") || /\.gnupg\/[^\s]*\.key/.test(normalized)) return true;
 	// Host agent credentials and package/registry tokens: the read tool already treats these
 	// as sensitive, the shell layer must agree or `cat … | curl` walks around the file check.
-	if (normalized.includes(".omo/agent/auth.json") || normalized.includes(".pi/agent/auth.json")) return true;
+	if (normalized.includes(".omo/agent/auth.json") || normalized.includes(".pi/agent/auth.json") || normalized.includes(".senpi/agent/auth.json")) return true;
 	if (normalized.includes(".docker/config.json") || normalized.includes(".config/gh/hosts.yml")) return true;
+	if (/(?:^|\/)\.config\/gcloud(?:\/|$)/.test(normalized)) return true;
 	if (basename === ".npmrc" || basename === ".pgpass" || basename === ".pypirc") return true;
 	// .env files hold secrets by convention; the well-known non-secret templates do not.
 	if (basename === ".env" || basename === ".envrc") return true;
 	if (basename.startsWith(".env.") && !/^\.env\.(example|sample|template|dist)(\.|$)/.test(basename)) return true;
+	// Loose credential-file names in any directory — keys, keystores, cloud service-account
+	// files, terraform state. The read layer treats these basenames as sensitive wherever
+	// they live; the shell layer must agree or `cat ./deploy_key | curl` walks around the
+	// file check. Fixture copies stay exempt: they are repository test data.
+	if (!fixtureCredentialPath(normalized)) {
+		if (basename === ".git-credentials" || basename === "secrets.json" || basename === "secrets.yaml" || basename === "secrets.yml" || basename === "credentials.json" || basename === "terraform.tfstate" || basename === ".htpasswd" || basename === "kubeconfig" || basename === ".vault-token" || basename === "deploy_key" || basename === "gcp-key.json") return true;
+		if (basename.endsWith(".pem") || basename.endsWith(".key") || basename.endsWith(".keystore") || basename.endsWith(".tfvars") || basename.endsWith(".tfvars.json") || basename.endsWith(".p12") || basename.endsWith(".pfx")) return true;
+		if (basename.endsWith(".json") && (basename.includes("service-account") || basename.includes("gcp-key"))) return true;
+		if (/^id_(?:rsa|dsa|ecdsa|ed25519)/.test(basename)) return true;
+	}
 	return false;
 }
 
@@ -2152,7 +2176,7 @@ function interpreterCommandText(info: { name: string; args: string[] }): string 
 				valueIndex += 1;
 				break;
 			}
-			if (arg === "-o" || arg === "+o") {
+			if (arg === "-o" || arg === "+o" || arg === "-O" || arg === "+O") {
 				valueIndex += 2;
 				continue;
 			}
@@ -2985,7 +3009,7 @@ function analyzeShellTextUncached(text: string, depth: number, cwd?: string, sup
 		if (!escalateOff && info.name === "tee" && info.args.some((arg) => !arg.startsWith("-") && securityGateWriteTarget(arg, dirState.cwd))) {
 			return violation("gate.config-write");
 		}
-		if (!escalateOff && (info.name === "cp" || info.name === "mv") && !info.name.startsWith("mv-")) {
+		if (!escalateOff && (info.name === "cp" || info.name === "mv")) {
 			const operands = credentialArgs(info.name, info.args).filter((arg) => !arg.startsWith("-"));
 			const destination = operands[operands.length - 1];
 			if (destination && securityGateWriteTarget(destination, dirState.cwd)) return violation("gate.config-write");
@@ -3128,6 +3152,21 @@ export function staticDeny(toolName: string, input: unknown, cwd?: string): Stat
 		const record = input as Record<string, unknown>;
 		const target = typeof record.path === "string" ? record.path : typeof record.file_path === "string" ? record.file_path : "";
 		if (securityGateWriteTarget(target, cwd)) return violation("gate.config-write");
+	}
+	if (toolName === "apply_patch" && input && typeof input === "object") {
+		// Patch targets sit on header lines (`*** Add File:`, `+++ b/path`); content
+		// lines mentioning a gate path in a string literal do not count as writes.
+		for (const value of Object.values(input as Record<string, unknown>)) {
+			for (const text of stringValues(value)) {
+				for (const line of text.split("\n")) {
+					const header = /^\*\*\* (?:Add|Update|Delete) File:\s*(\S+)/.exec(line)
+						?? /^\*\*\* Move to:\s*(\S+)/.exec(line)
+						?? /^[+]{3}\s+(?:b\/)?(\S+)/.exec(line)
+						?? /^[-]{3}\s+(?:a\/)?(\S+)/.exec(line);
+					if (header && securityGateWriteTarget(header[1], cwd)) return violation("gate.config-write");
+				}
+			}
+		}
 	}
 	if (!EXECUTABLE_TOOLS.has(toolName)) return null;
 	const texts = executableTexts(input, toolName);
@@ -3985,6 +4024,16 @@ function redactUrlCredentials(text: string): string {
 					changed = true;
 					continue;
 				}
+			}
+			// Token-only userinfo (`https://<token>@host`) is how git credentials are
+			// commonly embedded; ordinary lowercase usernames like `git` do not match
+			// the secret shape and stay visible.
+			if (userEnd > userStart && text[userEnd] === "@" && looksLikeSecretValue(text.slice(userStart, userEnd))) {
+				output += `${text.slice(cursor, schemeEnd + 3)}<redacted>@`;
+				cursor = userEnd + 1;
+				search = cursor;
+				changed = true;
+				continue;
 			}
 		}
 		search = schemeEnd + 3;

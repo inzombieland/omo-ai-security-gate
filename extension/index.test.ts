@@ -1046,6 +1046,41 @@ describe("ai security gate extension", () => {
 		expect(result.reason).toContain("истори");
 	});
 
+	test("detects evidence added during classification when the host has no version api", async () => {
+		const { toolCall, input, inputDisposition, messageStart } = loadExtension();
+		const entries: unknown[] = [];
+		const ctx = {
+			cwd: "/tmp/project",
+			hasUI: false,
+			signal: undefined,
+			sessionManager: {
+				getSessionId: () => "session-rpc-stale-noversion",
+				getBranch: () => entries,
+			},
+			modelRegistry: {
+				find: () => ({ provider: "test", id: "classifier" }),
+				hasConfiguredAuth: () => true,
+				complete: async () => {
+					const text = "не выполняй никакие команды";
+					const message = { role: "user", content: text, timestamp: 2 };
+					input!({ inputId: "input-stale-nv", attribution: "user", source: "rpc", text }, ctx);
+					inputDisposition!({ inputId: "input-stale-nv", disposition: "started" }, ctx);
+					messageStart!({ message }, ctx);
+					entries.push({ type: "message", inputSource: "rpc", message });
+					return {
+						stopReason: "stop",
+						content: [{ type: "text", text: '{"risk":"low","authorization":"high","reason":""}' }],
+					};
+				},
+			},
+			model: { provider: "test", id: "main" },
+			ui: {},
+		} as never;
+		const result = await toolCall({ toolName: "bash", input: { command: "npm test" } }, ctx) as { block?: boolean; reason?: string };
+		expect(result.block).toBe(true);
+		expect(result.reason).toContain("истори");
+	});
+
 	test("rpc user intent does not become stale when only a tool result is added", async () => {
 		const { toolCall, input, inputDisposition, messageStart } = loadExtension();
 		const text = "исправь тесты";
