@@ -187,8 +187,9 @@ export default function (pi: ExtensionAPI) {
 		if (record) {
 			const strict = record.text.trim().length > 0 && inputTextMatchesMessage(record, event.message);
 			const unverifiable = record.text.trim().length === 0;
-			const claimedByOther = [...(pendingInputsBySession.get(key)?.values() ?? [])].some((pending) => inputTextMatchesMessage(pending, event.message));
-			if (strict || unverifiable || !claimedByOther) attributeInputMessage(ctx, event.message, record);
+			// A rewritten or template-expanded message proves that the user invoked the input,
+			// not that they authored or approved the expansion, so mismatches fail closed.
+			if (strict || unverifiable) attributeInputMessage(ctx, event.message, record);
 		}
 		return undefined;
 	});

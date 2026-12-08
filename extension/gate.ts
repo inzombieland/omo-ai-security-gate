@@ -217,13 +217,15 @@ export function registerGate(pi: GateAPI, options: GateOptions): void {
 		const models = resolveModels(ctx);
 		if (!models.length) throw new Error("no classifier model with configured auth");
 
+		// Capture the version before the asynchronous branch read: a change during that
+		// await must compare as stale instead of being adopted as the baseline.
+		const evidenceVersion = sessionHistoryVersion(ctx.sessionManager);
 		const entries = await readBranchEntries(ctx);
 		const evidence = extractConversationEvidence(entries, INTENT_EVIDENCE_BUDGET, options.matcherFor(ctx));
 		// The LLM roundtrip can take tens of seconds. This best-effort version only
 		// decides whether the branch is worth re-reading; the comparison below is on
 		// the evidence the classifier actually uses, so sibling tool results do not
 		// poison every parallel preflight as stale user context.
-		const evidenceVersion = sessionHistoryVersion(ctx.sessionManager);
 		const built = buildClassifierUserMessage({
 			userIntent: evidence.userIntent,
 			agentContext: evidence.agentContext,
@@ -334,7 +336,7 @@ export function registerGate(pi: GateAPI, options: GateOptions): void {
 		let staticViolation: StaticRuleViolation | null = null;
 		let staticError: string | undefined;
 		try {
-			staticViolation = staticDeny(event.toolName, event.input, ctx.cwd);
+			staticViolation = staticDeny(event.toolName, event.input, ctx.cwd, { agentDir: options.agentDir, auditPath: auditPath() });
 		} catch (error) {
 			staticError = error instanceof Error ? error.message : String(error);
 		}
@@ -415,7 +417,7 @@ export function registerGate(pi: GateAPI, options: GateOptions): void {
 				verdict = {
 					...verdict,
 					decision: "ask",
-					reason: "Ввод слишком большой — классификатор проверил только начало и конец. Требуется подтверждение человека.",
+					reason: "Ввод слишком большой или слишком вложенный — классификатор проверил его не полностью. Требуется подтверждение человека.",
 				};
 			} else if (verdict.decision === "allow" && result.intentOmitted && verdict.risk !== "low") {
 				verdict = {
@@ -497,9 +499,9 @@ export function registerGate(pi: GateAPI, options: GateOptions): void {
 
 		const serializedPreview = confirmationInputPreview(event.toolName, event.input);
 		const exactPreview = isExecutableTool(event.toolName) || event.toolName === "write" || event.toolName === "edit" || event.toolName === "apply_patch";
-		// Bounded in both directions: 700 chars hid payloads in the middle of apply_patch or
-		// MCP inputs, while an uncapped write preview could dump hundreds of kilobytes into the dialog.
-		const preview = truncateMiddle(serializedPreview, exactPreview ? 24000 : 4000).text;
+		// Executable and file-writing previews must be exact: classifier and human truncation
+		// windows differ, so either middle-cut copy can hide the operation being approved.
+		const preview = exactPreview ? serializedPreview : truncateMiddle(serializedPreview, 4000).text;
 		const choice = await ctx.ui.select(
 			`AI security gate — требуется подтверждение\n\n${verdict.reason}\n\nИнструмент: ${event.toolName}\n${preview}\n\nРазрешить?`,
 			["Запретить", "Разрешить один раз"],

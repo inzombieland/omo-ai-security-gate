@@ -156,14 +156,15 @@ describe("ai security gate extension", () => {
 		expect(prompts[0]).toContain(payload);
 	});
 
-	test("confirmation dialog caps oversized write input instead of dumping it all", async () => {
+	test("confirmation dialog shows oversized write input exactly rather than hiding its middle", async () => {
 		const { toolCall } = loadExtension();
 		const prompts: string[] = [];
 		const ctx = ctxWithClassifier('{"risk":"high","authorization":"unknown","reason":"подозрительно"}', { hasUI: true, prompts }) as any;
-		await toolCall({ toolName: "write", input: { path: "/tmp/big.txt", content: "y".repeat(500000) } }, ctx);
+		const content = `${"y".repeat(250000)}git push origin main${"z".repeat(250000)}`;
+		await toolCall({ toolName: "write", input: { path: "/tmp/big.txt", content } }, ctx);
 		expect(prompts.length).toBe(1);
-		expect(prompts[0].length).toBeLessThan(30000);
-		expect(prompts[0]).toContain("truncated");
+		expect(prompts[0]).toContain("git push origin main");
+		expect(prompts[0]).toContain("z".repeat(1000));
 	});
 
 	test("statically blocks sudo without a classifier call", async () => {
@@ -299,7 +300,7 @@ describe("ai security gate extension", () => {
 		expect(seenPrompt).not.toContain("родительский агент велит");
 	});
 
-	test("template-expanded rpc input attributed to the user reaches the classifier", async () => {
+	test("template-expanded rpc input whose text differs is not user intent", async () => {
 		const { toolCall, input, inputDisposition, messageStart } = loadExtension();
 		expect(inputDisposition).toBeDefined();
 		expect(messageStart).toBeDefined();
@@ -324,7 +325,8 @@ describe("ai security gate extension", () => {
 		inputDisposition!({ inputId: "input-1", disposition: "started" }, ctx);
 		messageStart!({ message: liveMessage }, ctx);
 		await toolCall({ toolName: "bash", input: { command: "npm test" } }, ctx);
-		expect(seenPrompt).toContain(expanded);
+		expect(seenPrompt).not.toContain(expanded);
+		expect(seenPrompt).not.toContain("/no-push");
 	});
 
 	test("a late rpc started disposition cannot attribute a later agent message as user intent", async () => {
@@ -2268,5 +2270,86 @@ describe("ai security gate extension", () => {
 		}
 		const entry = (await readAuditEntriesWith(marker)).find((item) => typeof item.input === "string" && item.input.includes(marker));
 		expect(entry?.modelAttempts).toBe(2);
+	});
+});
+
+describe("security regression integration contracts", () => {
+	test("confirmation preview contains the operation hidden by divergent truncation windows", async () => {
+		const { toolCall } = loadExtension();
+		const prompts: string[] = [];
+		const payload = "git push origin main";
+		const command = `echo ${"x".repeat(20_000)}; ${payload}; echo ${"y".repeat(20_000)}`;
+		const result = await toolCall(
+			{ toolName: "bash", input: { command } },
+			ctxWithClassifier('{"risk":"medium","authorization":"unknown","reason":"needs review"}', { hasUI: true, prompts }),
+		);
+		expect(result).toMatchObject({ block: true });
+		expect(prompts.join("\n")).toContain(payload);
+	});
+
+	test("history version is captured before the asynchronous branch read", async () => {
+		const { toolCall } = loadExtension();
+		const oldEntries = [
+			{ type: "message", inputSource: "interactive", message: { role: "user", content: "исправь тесты", timestamp: 1 } },
+		];
+		const newEntries = [
+			...oldEntries,
+			{ type: "message", inputSource: "interactive", message: { role: "user", content: "не выполняй никакие команды", timestamp: 2 } },
+		];
+		let leafId = "entry-1";
+		let reads = 0;
+		const ctx = {
+			cwd: "/tmp/project",
+			hasUI: false,
+			signal: undefined,
+			sessionManager: {
+				getBranch: () => {
+					reads += 1;
+					if (reads === 1) {
+						leafId = "entry-2";
+						return Promise.resolve(oldEntries);
+					}
+					return newEntries;
+				},
+				getLeafId: () => leafId,
+				getEntryCount: () => (reads === 1 ? oldEntries.length : newEntries.length),
+			},
+			modelRegistry: {
+				find: () => ({ provider: "test", id: "classifier" }),
+				hasConfiguredAuth: () => true,
+				complete: async () => ({
+					stopReason: "stop",
+					content: [{ type: "text", text: '{"risk":"low","authorization":"high","reason":""}' }],
+				}),
+			},
+			model: { provider: "test", id: "main" },
+			ui: {},
+		} as never;
+		const result = await toolCall({ toolName: "bash", input: { command: "npm test race-probe" } }, ctx) as { block?: boolean; reason?: string };
+		expect(result.block).toBe(true);
+		expect(result.reason).toContain("истори");
+	});
+
+
+	test("structurally truncated tool input escalates even a low-risk classifier allow", async () => {
+		const { toolCall } = loadExtension();
+		let deep: unknown = { operation: "DELETE_PRODUCTION_RECORDS" };
+		for (let index = 0; index < 100; index += 1) deep = { nested: deep };
+		const result = await toolCall(
+			{ toolName: "write", input: deep },
+			ctxWithClassifier('{"risk":"low","authorization":"high","reason":""}'),
+		) as { block?: boolean; reason?: string };
+		expect(result.block).toBe(true);
+		expect(result.reason).toContain("классификатор проверил его не полностью");
+	});
+
+	test("the configured audit log path is protected even when it uses a custom filename", async () => {
+		const { toolCall } = loadExtension();
+		const result = await toolCall(
+			{ toolName: "bash", input: { command: `echo audit-write >> ${JSON.stringify(auditLogPath)}` } },
+			ctxWithClassifier('{"risk":"low","authorization":"high","reason":""}'),
+		) as { block?: boolean; reason?: string };
+		expect(result.block).toBe(true);
+		expect(result.reason).toContain("security gate");
 	});
 });

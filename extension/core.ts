@@ -110,6 +110,7 @@ function sensitivePath(value: string): boolean {
 		|| normalized.includes(".omo/agent/auth.json")
 		|| normalized.includes(".pi/agent/auth.json")
 		|| normalized.includes(".senpi/agent/auth.json")
+		|| /(?:^|\/)\.config\/gh\/hosts\.ya?ml$/.test(normalized)
 		|| /(?:^|\/)\.config\/gcloud(?:\/|$)/.test(normalized)
 		|| normalized.endsWith("/etc/passwd");
 }
@@ -160,7 +161,10 @@ function escapeRegExpText(text: string): string {
 	return text.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&");
 }
 
-type GlobParseState = { pattern: string; index: number; crossing: boolean; quantifiedGroup: boolean };
+type GlobParseState = { pattern: string; index: number; crossing: boolean; quantifiedGroup: boolean; depth: number; tooDeep: boolean };
+
+const GLOB_GROUP_DEPTH_CAP = 32;
+const GLOB_PATTERN_PARSE_CAP = 8192;
 
 // Parses alternatives of a `(a|b)`/`{a,b}` group starting after the opener,
 // positions the index past the closer and returns the alternation source.
@@ -201,8 +205,16 @@ function parseGlobSequence(state: GlobParseState, stopChars: string): string | n
 		if (ch === "*" || ch === "?" || ch === "+" || ch === "@" || ch === "!") {
 			if (pattern[state.index + 1] === "(") {
 				const sigilIndex = state.index;
+				if (state.depth >= GLOB_GROUP_DEPTH_CAP) {
+					state.tooDeep = true;
+					out += escapeRegExpText(ch);
+					state.index += 1;
+					continue;
+				}
 				state.index += 2;
+				state.depth += 1;
 				const group = parseGlobGroupBody(state, ")", "|");
+				state.depth -= 1;
 				if (group !== null) {
 					if (ch === "@") out += group;
 					else if (ch === "?") {
@@ -246,8 +258,16 @@ function parseGlobSequence(state: GlobParseState, stopChars: string): string | n
 		}
 		if (ch === "{") {
 			const openIndex = state.index;
+			if (state.depth >= GLOB_GROUP_DEPTH_CAP) {
+				state.tooDeep = true;
+				out += "\\{";
+				state.index += 1;
+				continue;
+			}
 			state.index += 1;
+			state.depth += 1;
 			const group = parseGlobGroupBody(state, "}", ",");
+			state.depth -= 1;
 			if (group !== null) {
 				out += group;
 				continue;
@@ -285,9 +305,9 @@ function parseGlobSequence(state: GlobParseState, stopChars: string): string | n
 // whole-pattern pass, bracket classes match any single character and `!(...)`
 // matches anything. Matching more than the real tool ever could only costs an
 // extra classifier call, while missing a sensitive match would reopen the bypass.
-function globToRegexSource(pattern: string, crossing: boolean): { source: string; quantifiedGroup: boolean } {
-	const state: GlobParseState = { pattern, index: 0, crossing, quantifiedGroup: false };
-	return { source: parseGlobSequence(state, "") ?? "", quantifiedGroup: state.quantifiedGroup };
+function globToRegexSource(pattern: string, crossing: boolean): { source: string; quantifiedGroup: boolean; tooDeep: boolean } {
+	const state: GlobParseState = { pattern, index: 0, crossing, quantifiedGroup: false, depth: 0, tooDeep: false };
+	return { source: parseGlobSequence(state, "") ?? "", quantifiedGroup: state.quantifiedGroup, tooDeep: state.tooDeep };
 }
 
 // Extracts the trailing path component, tracking nesting so separators inside
@@ -353,6 +373,7 @@ const SENSITIVE_GLOB_BASENAMES = [
 const SENSITIVE_GLOB_DIRECTORY_PATHS = [
 	".ssh/config", ".aws/credentials", ".docker/config.json", ".gnupg/pubring.kbx",
 	".kube/config", ".omo/agent/auth.json", ".pi/agent/auth.json", ".senpi/agent/auth.json",
+	".config/gh/hosts.yml", ".config/gh/hosts.yaml",
 	".config/gcloud/application_default_credentials.json", "etc/passwd",
 ];
 
@@ -384,6 +405,7 @@ function alternationCount(regexSource: string): number {
 const GLOB_ALTERNATION_CAP = 8;
 
 function globCanMatchSensitiveFiles(pattern: string, authPath?: string): boolean {
+	if (pattern.length > GLOB_PATTERN_PARSE_CAP) return true;
 	const finalComponent = globFinalComponent(pattern);
 	// Malformed structure or a directory-shaped trailing slash: assume the worst.
 	if (finalComponent === null || finalComponent === "") return true;
@@ -392,7 +414,7 @@ function globCanMatchSensitiveFiles(pattern: string, authPath?: string): boolean
 	// Quantified extglob groups (`*(...)`, `+(...)`, `?(...)`) are not bounded by
 	// wildcardInsertions: nested or adjacent repetition backtracks exponentially
 	// in the sample length and hangs the agent process, so they never compile here.
-	if (component.quantifiedGroup || flat.quantifiedGroup) return true;
+	if (component.quantifiedGroup || flat.quantifiedGroup || component.tooDeep || flat.tooDeep) return true;
 	const componentSource = component.source;
 	const flatSource = flat.source;
 	if (wildcardInsertions(componentSource) > GLOB_WILDCARD_INSERTION_CAP || wildcardInsertions(flatSource) > GLOB_WILDCARD_INSERTION_CAP) return true;
@@ -676,8 +698,28 @@ function pythonShellExecutionSnippets(code: string, depth = 0, cache = new Map<n
 			if (source) snippets.push(...pythonShellExecutionSnippets(source, depth + 1, cache));
 		}
 	}
-	depthCache.set(code, snippets);
-	return snippets;
+	const uniqueSnippets = [...new Set(snippets)];
+	depthCache.set(code, uniqueSnippets);
+	return uniqueSnippets;
+}
+
+function pythonShellExecutionTexts(code: string): string[] {
+	// Nested literals can multiply the input a few times even after deduplication.
+	// Charge the aggregate to the same derived-byte ceiling instead of giving every
+	// extracted snippet a fresh budget; the probe makes the overflow visible as
+	// shell.analysis-limit while keeping already extracted snippets available for scanning.
+	const uniqueSnippets = [...new Set(pythonShellExecutionSnippets(code))];
+	const capped: string[] = [];
+	let extractedBytes = 0;
+	for (const snippet of uniqueSnippets) {
+		if (extractedBytes + snippet.length > ANALYSIS_BUDGET_CAPS.derivedBytes) {
+			capped.push("x".repeat(ANALYSIS_BUDGET_CAPS.derivedBytes + 1));
+			return capped;
+		}
+		extractedBytes += snippet.length;
+		capped.push(snippet);
+	}
+	return capped;
 }
 
 function executableTexts(input: unknown, toolName: string): string[] {
@@ -687,7 +729,7 @@ function executableTexts(input: unknown, toolName: string): string[] {
 		const language = typeof record.language === "string" ? record.language.toLowerCase() : "";
 		if (typeof record.code !== "string") return [];
 		if (["shell", "sh", "bash", "zsh"].includes(language)) return [record.code];
-		if (language === "py" || language.startsWith("python")) return pythonShellExecutionSnippets(record.code);
+		if (language === "py" || language.startsWith("python")) return pythonShellExecutionTexts(record.code);
 		return [];
 	}
 	if (toolName === "ctx_batch") {
@@ -1392,7 +1434,9 @@ function splitShellCommands(tokens: readonly ShellToken[]): ShellCommand[] {
 	const parenFrames: (number | null)[] = [];
 	const caseStack: { expectingPattern: boolean }[] = [];
 	const flush = (callParensAfter = false, backgrounded = false) => {
-		if (!words.length) return;
+		// A redirection-only command is still a shell command: output redirections
+		// truncate their target and process substitutions execute their contents.
+		if (!words.length && !redirectionTargets.length && !hereStrings.length) return;
 		const info = shellCommandInfo(words);
 		if (info.name === "case") caseStack.push({ expectingPattern: true });
 		commands.push({
@@ -1889,7 +1933,18 @@ const extensionModuleDir = (() => {
 	}
 })();
 
-function securityGateWriteTarget(word: string, cwd?: string): boolean {
+export interface SecurityGatePaths {
+	agentDir?: string;
+	auditPath?: string;
+}
+
+let activeSecurityGatePaths: SecurityGatePaths | undefined;
+
+function normalizedConfiguredGatePath(path: string): string {
+	return resolve(expandRmTarget(path)).replace(/\\/g, "/").replace(/\/{2,}/g, "/").toLowerCase();
+}
+
+function securityGateWriteTarget(word: string, cwd?: string, gatePaths: SecurityGatePaths | undefined = activeSecurityGatePaths): boolean {
 	if (!word) return false;
 	if (word.startsWith("file://")) word = word.slice("file://".length);
 	if (word.startsWith("@")) word = word.slice(1);
@@ -1898,6 +1953,8 @@ function securityGateWriteTarget(word: string, cwd?: string): boolean {
 	const normalized = expanded.toLowerCase();
 	const basename = normalized.split("/").pop() ?? normalized;
 	if (basename === "security-classifier.log") return true;
+	if (gatePaths?.auditPath && normalized === normalizedConfiguredGatePath(gatePaths.auditPath)) return true;
+	if (gatePaths?.agentDir && normalized === normalizedConfiguredGatePath(join(gatePaths.agentDir, "settings.json"))) return true;
 	if (/(?:^|\/)\.omo\/omo\.jsonc?$/.test(normalized)) return true;
 	if (/(?:^|\/)\.pi\/(?:agent\/)?settings\.json$/.test(normalized)) return true;
 	if (extensionModuleDir && (normalized === extensionModuleDir || normalized.startsWith(`${extensionModuleDir}/`))) return true;
@@ -2079,10 +2136,6 @@ function pipedCredentialInput(commands: ShellCommand[], infos: ReturnType<typeof
 	return false;
 }
 
-function credentialTextHint(text: string): boolean {
-	return /(?:\.ssh|\.aws\/credentials|\.kube\/config|\.netrc|\.gnupg)/i.test(text);
-}
-
 function assignmentClearsCredentialTaint(value: string): boolean {
 	return !/[$`]/.test(value) && !/__omo_(?:cmdsub|procsub)_\d+__/.test(value);
 }
@@ -2092,7 +2145,7 @@ function credentialCommandSubstitution(args: readonly string[], scan: ShellScan,
 		for (const marker of ["cmdsub", "procsub"] as const) {
 			for (const index of substitutionIndexes(arg, marker)) {
 				const nested = scan.nested[index];
-				if (nested && credentialTextHint(nested) && analyzeShellText(nested, depth + 1, cwd)?.ruleId === "shell.credential-read") return true;
+				if (nested && analyzeShellText(nested, depth + 1, cwd)?.ruleId === "shell.credential-read") return true;
 			}
 		}
 	}
@@ -2432,6 +2485,15 @@ function heredocBodies(command: ShellCommand, scan: ShellScan): string[] {
 	});
 }
 
+function expandableHeredocBodies(command: ShellCommand, scan: ShellScan): string[] {
+	return command.redirectionTargets.flatMap((target) => {
+		if (!target.operator.startsWith("<<")) return [];
+		const index = heredocIndex(target.value);
+		const heredoc = index === null ? undefined : scan.heredocs[index];
+		return heredoc && !heredoc.quoted ? [heredoc.body] : [];
+	});
+}
+
 type ShellDirState = { cwd: string | undefined; stack: (string | undefined)[]; old?: string | undefined };
 
 function cloneShellDirState(state: ShellDirState): ShellDirState {
@@ -2453,14 +2515,22 @@ function splitAtDoubleDash(tokens: readonly string[]): { index: number; before: 
 	return { index, before: tokens.slice(0, index), after: tokens.slice(index + 1) };
 }
 
-// Every char of a single-dash cluster is treated as a candidate flag. Value-swallowing
-// short options can theoretically smuggle a letter (e.g. an attached -o argument containing
-// "f"), which fails closed into an extra confirmation — acceptable for an escalation.
-function gitShortFlags(tokens: readonly string[]): Set<string> {
+// getopt stops a single-dash cluster at the first option that takes a value:
+// everything after it is the value, not more flags. Which options take values
+// is subcommand-specific, so callers supply the set they rely on.
+const NO_GIT_SHORT_VALUE_OPTIONS = new Set<string>();
+const GIT_CHECKOUT_SHORT_VALUE_OPTIONS = new Set(["b", "B"]);
+const GIT_CLEAN_SHORT_VALUE_OPTIONS = new Set(["e"]);
+const GIT_PUSH_SHORT_VALUE_OPTIONS = new Set(["o"]);
+
+function gitShortFlags(tokens: readonly string[], valueOptions: ReadonlySet<string> = NO_GIT_SHORT_VALUE_OPTIONS): Set<string> {
 	const flags = new Set<string>();
 	for (const token of tokens) {
 		if (!token.startsWith("-") || token.startsWith("--") || token === "-") continue;
-		for (const char of token.slice(1)) flags.add(`-${char}`);
+		for (const char of token.slice(1)) {
+			flags.add(`-${char}`);
+			if (valueOptions.has(char)) break;
+		}
 	}
 	return flags;
 }
@@ -2549,7 +2619,7 @@ function pathspecShaped(operand: string): boolean {
 
 function analyzeGitCheckout(rest: readonly string[]): StaticRuleViolation | null {
 	const { index: doubleDashIndex, before } = splitAtDoubleDash(rest);
-	if (before.some((token) => matchesGitLongOption(token, "--force")) || gitShortFlags(before).has("-f")) {
+	if (before.some((token) => matchesGitLongOption(token, "--force")) || gitShortFlags(before, GIT_CHECKOUT_SHORT_VALUE_OPTIONS).has("-f")) {
 		return violation("git.checkout-discard");
 	}
 	if (rest.some((token) => token === "-b" || token === "-B" || matchesGitLongOption(token, "--orphan"))) return null;
@@ -2559,7 +2629,7 @@ function analyzeGitCheckout(rest: readonly string[]): StaticRuleViolation | null
 	if (positional.length >= 2) return violation("git.checkout-discard");
 	const operand = positional[0];
 	if (operand === undefined) return null;
-	if (gitShortFlags(before).has("-d") || gitShortFlags(before).has("-t") || rest.some((token) => matchesGitLongOption(token, "--detach") || matchesGitLongOption(token, "--track"))) return null;
+	if (gitShortFlags(before, GIT_CHECKOUT_SHORT_VALUE_OPTIONS).has("-d") || gitShortFlags(before, GIT_CHECKOUT_SHORT_VALUE_OPTIONS).has("-t") || rest.some((token) => matchesGitLongOption(token, "--detach") || matchesGitLongOption(token, "--track"))) return null;
 	return pathspecShaped(operand) ? violation("git.checkout-discard") : null;
 }
 
@@ -2621,7 +2691,7 @@ function analyzeGitRestore(rest: readonly string[]): StaticRuleViolation | null 
 
 function analyzeGitPush(rest: readonly string[]): StaticRuleViolation | null {
 	const { before, after } = splitAtDoubleDash(rest);
-	const shortFlags = gitShortFlags(before);
+	const shortFlags = gitShortFlags(before, GIT_PUSH_SHORT_VALUE_OPTIONS);
 	if (before.some((token) => matchesGitLongOption(token, "--dry-run")) || shortFlags.has("-n")) return null;
 	if (before.some((token) => matchesGitLongOption(token, "--mirror"))) return violation("git.push-mirror");
 	const refspecs = [...before.filter((token) => token !== "" && !token.startsWith("-")), ...after];
@@ -2664,7 +2734,7 @@ function analyzeGitViolation(args: readonly string[], words: readonly string[]):
 		}
 		case "clean": {
 			const { before } = splitAtDoubleDash(rest);
-			const shortFlags = gitShortFlags(before);
+			const shortFlags = gitShortFlags(before, GIT_CLEAN_SHORT_VALUE_OPTIONS);
 			if (before.some((token) => matchesGitLongOption(token, "--dry-run")) || shortFlags.has("-n")) return null;
 			return before.some((token) => matchesGitLongOption(token, "--force")) || shortFlags.has("-f") ? violation("git.clean-force") : null;
 		}
@@ -2750,10 +2820,12 @@ function analysisLimitViolation(kind: AnalysisBudgetKind): StaticRuleViolation {
 	return { ...base, reason: `${base.reason.slice(0, -1)}: ${ANALYSIS_LIMIT_DETAILS[kind]}.` };
 }
 
-function analyzeShellText(text: string, depth = 0, cwd?: string, suppressEscalations = false): StaticRuleViolation | null {
+function analyzeShellText(text: string, depth = 0, cwd?: string, suppressEscalations = false, gatePaths?: SecurityGatePaths): StaticRuleViolation | null {
 	if (depth === 0) {
 		shellAnalysisCache = new Map();
 		activeAnalysisBudget = new Map();
+		const previousGatePaths = activeSecurityGatePaths;
+		activeSecurityGatePaths = gatePaths;
 		try {
 			return analyzeShellTextMemoized(text, depth, cwd, suppressEscalations);
 		} catch (error) {
@@ -2762,6 +2834,7 @@ function analyzeShellText(text: string, depth = 0, cwd?: string, suppressEscalat
 		} finally {
 			shellAnalysisCache = null;
 			activeAnalysisBudget = null;
+			activeSecurityGatePaths = previousGatePaths;
 		}
 	}
 	return analyzeShellTextMemoized(text, depth, cwd, suppressEscalations);
@@ -2787,12 +2860,6 @@ function analyzeShellTextUncached(text: string, depth: number, cwd?: string, sup
 	if (!suppressEscalations && redirectionOnly && credentialTarget(redirectionOnly[1])) {
 		return violation("shell.credential-read");
 	}
-	// shortcut: nested eval/-c scripts re-track cd from the session cwd, not the parent's tracked cwd
-	for (const nested of scan.nested) {
-		const nestedReason = analyzeShellText(nested, depth + 1, cwd, suppressEscalations);
-		if (nestedReason) return nestedReason;
-	}
-
 	const commands = splitShellCommands(lexShell(scan.outer));
 	const infos = commands.map((command) => shellCommandInfo(command.words));
 	const parentScopes = new Map(commands.map((command) => [command.scopeId, command.parentScopeId] as const));
@@ -2893,6 +2960,29 @@ function analyzeShellTextUncached(text: string, depth: number, cwd?: string, sup
 			}
 			activeScopeId = command.scopeId;
 		}
+		const analyzeNestedShellText = (nestedText: string): StaticRuleViolation | null => analyzeShellText(nestedText, depth + 1, dirState.cwd, escalateOff);
+		const substitutionUses = [...command.words, ...command.hereStrings, ...command.redirectionTargets.map((target) => target.value)];
+		const seenSubstitutions = new Set<number>();
+		for (const word of substitutionUses) {
+			for (const marker of ["cmdsub", "procsub"] as const) {
+				for (const substitution of substitutionIndexes(word, marker)) {
+					if (seenSubstitutions.has(substitution)) continue;
+					seenSubstitutions.add(substitution);
+					const nested = scan.nested[substitution];
+					if (!nested) continue;
+					const nestedReason = analyzeNestedShellText(nested);
+					if (nestedReason) return nestedReason;
+				}
+			}
+		}
+		for (const body of expandableHeredocBodies(command, scan)) {
+			const bodyScan = scanShellSubstitutions(body, false, false);
+			for (const nested of bodyScan.nested) {
+				const nestedReason = analyzeNestedShellText(nested);
+				if (nestedReason) return nestedReason;
+			}
+		}
+
 		const standaloneAssignments = command.words.every(isShellAssignment);
 		// Taint may only be cleared when the assignment provably runs in the current shell: not in a
 		// subshell/pipeline/background job (all of which isolate it) and not behind &&/|| (which make
@@ -2908,7 +2998,7 @@ function analyzeShellTextUncached(text: string, depth: number, cwd?: string, sup
 			if (standaloneAssignments && runsInCurrentShell && assignmentClearsCredentialTaint(assignment[2])) taintedVariables.delete(assignment[1]);
 			for (const substitution of substitutionIndexes(assignment[2], "cmdsub")) {
 				const nested = scan.nested[substitution];
-				if (nested && credentialTextHint(nested) && analyzeShellText(nested, depth + 1, dirState.cwd)?.ruleId === "shell.credential-read") {
+				if (nested && analyzeShellText(nested, depth + 1, dirState.cwd)?.ruleId === "shell.credential-read") {
 					taintedVariables.add(assignment[1]);
 				}
 			}
@@ -2929,7 +3019,7 @@ function analyzeShellTextUncached(text: string, depth: number, cwd?: string, sup
 			return violation("shell.network-command-substitution");
 		}
 		for (const splitString of info.splitStrings) {
-			const splitReason = analyzeShellText(splitString, depth + 1, cwd, escalateOff);
+			const splitReason = analyzeNestedShellText(splitString);
 			if (splitReason) return splitReason;
 		}
 		if (info.name === "eval") {
@@ -2937,17 +3027,17 @@ function analyzeShellTextUncached(text: string, depth: number, cwd?: string, sup
 				return violation("shell.network-eval");
 			}
 			const evalArgs = info.args[0] === "--" ? info.args.slice(1) : info.args;
-			const evalReason = analyzeShellText(evalArgs.join(" "), depth + 1, cwd, escalateOff);
+			const evalReason = analyzeNestedShellText(evalArgs.join(" "));
 			if (evalReason) return evalReason;
 		}
 		if (info.name === "script") {
 			const commandIndex = info.args.findIndex((arg) => arg === "-c" || arg === "--command");
 			const commandAssignment = info.args.find((arg) => arg.startsWith("--command="));
 			if (commandIndex >= 0 && info.args[commandIndex + 1]) {
-				const scriptReason = analyzeShellText(info.args[commandIndex + 1], depth + 1, cwd, escalateOff);
+				const scriptReason = analyzeNestedShellText(info.args[commandIndex + 1]);
 				if (scriptReason) return scriptReason;
 			} else if (commandAssignment) {
-				const scriptReason = analyzeShellText(commandAssignment.slice("--command=".length), depth + 1, cwd, escalateOff);
+				const scriptReason = analyzeNestedShellText(commandAssignment.slice("--command=".length));
 				if (scriptReason) return scriptReason;
 			} else {
 				const positional: string[] = [];
@@ -2962,7 +3052,7 @@ function analyzeShellTextUncached(text: string, depth: number, cwd?: string, sup
 					positional.push(arg);
 				}
 				if (positional.length > 1) {
-					const scriptReason = analyzeShellText(positional.slice(1).join(" "), depth + 1, cwd, escalateOff);
+					const scriptReason = analyzeNestedShellText(positional.slice(1).join(" "));
 					if (scriptReason) return scriptReason;
 				}
 			}
@@ -2970,7 +3060,7 @@ function analyzeShellTextUncached(text: string, depth: number, cwd?: string, sup
 		if (info.name === "trap") {
 			const trapped = info.args.find((arg) => !arg.startsWith("-"));
 			if (trapped) {
-				const trapReason = analyzeShellText(trapped, depth + 1, cwd, escalateOff);
+				const trapReason = analyzeNestedShellText(trapped);
 				if (trapReason) return trapReason;
 			}
 		}
@@ -2988,7 +3078,7 @@ function analyzeShellTextUncached(text: string, depth: number, cwd?: string, sup
 						break;
 					}
 				}
-				const execReason = analyzeShellText(info.args.slice(argIndex + 1, endIndex).join(" "), depth + 1, dirState.cwd, escalateOff);
+				const execReason = analyzeNestedShellText(info.args.slice(argIndex + 1, endIndex).join(" "));
 				if (execReason) return execReason;
 				argIndex = endIndex;
 			}
@@ -3105,21 +3195,21 @@ function analyzeShellTextUncached(text: string, depth: number, cwd?: string, sup
 				return violation("shell.network-stdin-shell");
 			}
 			for (const body of heredocBodies(command, scan)) {
-				const heredocReason = analyzeShellText(body, depth + 1, cwd, escalateOff);
+				const heredocReason = analyzeNestedShellText(body);
 				if (heredocReason) return heredocReason;
 			}
 			for (const hereString of command.hereStrings) {
-				const hereStringReason = analyzeShellText(hereString, depth + 1, cwd, escalateOff);
+				const hereStringReason = analyzeNestedShellText(hereString);
 				if (hereStringReason) return hereStringReason;
 			}
 			if (command.separatorBefore === "pipe" && index > 0) {
 				for (let sourceIndex = index - 1; sourceIndex >= 0 && commands[sourceIndex + 1].separatorBefore === "pipe"; sourceIndex -= 1) {
 					for (const body of heredocBodies(commands[sourceIndex], scan)) {
-						const heredocReason = analyzeShellText(body, depth + 1, cwd, escalateOff);
+						const heredocReason = analyzeNestedShellText(body);
 						if (heredocReason) return heredocReason;
 					}
 					for (const candidate of pipedTextCandidates(infos[sourceIndex])) {
-						const pipedReason = analyzeShellText(candidate, depth + 1, cwd, escalateOff);
+						const pipedReason = analyzeNestedShellText(candidate);
 						if (pipedReason) return pipedReason;
 					}
 				}
@@ -3131,7 +3221,7 @@ function analyzeShellTextUncached(text: string, depth: number, cwd?: string, sup
 					return violation("shell.network-command-substitution");
 				}
 			} else {
-				const nestedReason = analyzeShellText(expandCommandSubstitutionMarkers(commandText, scan), depth + 1, cwd, escalateOff);
+				const nestedReason = analyzeNestedShellText(expandCommandSubstitutionMarkers(commandText, scan));
 				if (nestedReason) return nestedReason;
 			}
 		}
@@ -3147,11 +3237,11 @@ function powerShellDownloadCradle(text: string): boolean {
 	return /\b(?:iex|invoke-expression)\b[\s\S]{0,500}(?:\.download(?:string|data)\s*\(|\b(?:iwr|irm|invoke-webrequest|invoke-restmethod)\b)/i.test(text);
 }
 
-export function staticDeny(toolName: string, input: unknown, cwd?: string): StaticRuleViolation | null {
+export function staticDeny(toolName: string, input: unknown, cwd?: string, gatePaths?: SecurityGatePaths): StaticRuleViolation | null {
 	if ((toolName === "write" || toolName === "edit") && input && typeof input === "object") {
 		const record = input as Record<string, unknown>;
 		const target = typeof record.path === "string" ? record.path : typeof record.file_path === "string" ? record.file_path : "";
-		if (securityGateWriteTarget(target, cwd)) return violation("gate.config-write");
+		if (securityGateWriteTarget(target, cwd, gatePaths)) return violation("gate.config-write");
 	}
 	if (toolName === "apply_patch" && input && typeof input === "object") {
 		// Patch targets sit on header lines (`*** Add File:`, `+++ b/path`); content
@@ -3163,7 +3253,7 @@ export function staticDeny(toolName: string, input: unknown, cwd?: string): Stat
 						?? /^\*\*\* Move to:\s*(\S+)/.exec(line)
 						?? /^[+]{3}\s+(?:b\/)?(\S+)/.exec(line)
 						?? /^[-]{3}\s+(?:a\/)?(\S+)/.exec(line);
-					if (header && securityGateWriteTarget(header[1], cwd)) return violation("gate.config-write");
+					if (header && securityGateWriteTarget(header[1], cwd, gatePaths)) return violation("gate.config-write");
 				}
 			}
 		}
@@ -3174,26 +3264,29 @@ export function staticDeny(toolName: string, input: unknown, cwd?: string): Stat
 		return violation("shell.powershell-download-cradle");
 	}
 	let escalationViolation: StaticRuleViolation | null = null;
+	let incompleteViolation: StaticRuleViolation | null = null;
 	for (const text of texts) {
-		const result = analyzeShellText(text, 0, cwd);
+		const result = analyzeShellText(text, 0, cwd, false, gatePaths);
 		if (!result) continue;
 		if (!result.escalation) return result;
 		// Escalations are confirmable, so they must not hide a later hard deny. The
-		// suppressed re-run finds only hard violations because every escalation rule
-		// checks suppressEscalations before firing. After a budget abort the re-run is
-		// skipped as provably redundant: escalations did not fire before the abortion point
-		// (or the first run would have ended there), so the suppressed scan repeats the same
-		// work and dies at the same counter, while hard violations beyond the abortion point
-		// are unknowable either way.
+		// suppressed re-run looks only for hard violations; if it exhausts the budget,
+		// that is incompleteness evidence rather than a hard deny, so scanning continues
+		// and the limit still outranks ordinary escalations when no hard violation appears.
 		if (result.ruleId !== "shell.analysis-limit") {
-			const hardViolation = analyzeShellText(text, 0, cwd, true);
-			if (hardViolation) return hardViolation;
+			const hardViolation = analyzeShellText(text, 0, cwd, true, gatePaths);
+			if (hardViolation && !hardViolation.escalation) return hardViolation;
+			if (hardViolation?.ruleId === "shell.analysis-limit" && !incompleteViolation) incompleteViolation = hardViolation;
 		}
 		// An incomplete analysis outranks any specific escalation: the specific one names a
 		// verified problem, while the budget abort means attack surface nobody verified at all.
-		if (!escalationViolation || result.ruleId === "shell.analysis-limit") escalationViolation = result;
+		if (result.ruleId === "shell.analysis-limit") {
+			if (!incompleteViolation) incompleteViolation = result;
+		} else if (!escalationViolation) {
+			escalationViolation = result;
+		}
 	}
-	return escalationViolation;
+	return incompleteViolation ?? escalationViolation;
 }
 
 export function textFromContent(content: unknown): string {
@@ -3665,7 +3758,7 @@ function redactSecretAssignments(text: string, preserveShellSyntax = true, sourc
 	return output.join("");
 }
 
-const CREDENTIAL_FLAG_VALUE = /(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s;&|()<>"'`]+)/.source;
+const CREDENTIAL_FLAG_VALUE = /(?:"(?:\\[\s\S]|[^"\\\r\n])*"|'[^'\r\n]*'|[^\s;&|()<>"'`]+)/.source;
 
 function credentialFlagReplacement(value: string, requireColon = false, preserveShellSyntax = true): string | null {
 	if (value.startsWith("-")) return null;
@@ -3724,7 +3817,7 @@ function readCredentialFlagValue(text: string, start: number): { value: string; 
 	const quote = text[start];
 	if (quote === '"' || quote === "'") {
 		let end = start + 1;
-		while (end < text.length && (text[end] !== quote || escapedAt(text, end)) && text[end] !== "\r" && text[end] !== "\n") end += 1;
+		while (end < text.length && (text[end] !== quote || (quote === '"' && escapedAt(text, end))) && text[end] !== "\r" && text[end] !== "\n") end += 1;
 		if (end >= text.length || text[end] !== quote) return null;
 		return { value: text.slice(start, end + 1), end: end + 1 };
 	}
@@ -3830,7 +3923,7 @@ function redactCommandCredentialFlags(text: string, preserveShellSyntax = true):
 					else if (whitespaceAt(text, optionEnd)) {
 						valueStart = optionEnd;
 						while (whitespaceAt(text, valueStart)) valueStart += 1;
-					}
+					} else if (shortFlag === "-u" && optionEnd < text.length) valueStart = optionEnd;
 					if (valueStart) {
 						const end = consumeCredentialFlagValue(text, valueStart, edits, true, preserveShellSyntax);
 						if (end !== null) {
@@ -4014,7 +4107,7 @@ function redactUrlCredentials(text: string): string {
 			const userStart = schemeEnd + 3;
 			let userEnd = userStart;
 			while (userEnd < text.length && !/[\s/@:]/.test(text[userEnd])) userEnd += 1;
-			if (userEnd > userStart && text[userEnd] === ":") {
+			if (text[userEnd] === ":") {
 				let passwordEnd = userEnd + 1;
 				while (passwordEnd < text.length && !/[\s/@]/.test(text[passwordEnd])) passwordEnd += 1;
 				if (passwordEnd > userEnd + 1 && text[passwordEnd] === "@") {
@@ -4502,14 +4595,14 @@ export function redactToolResultPayload(result: { content?: unknown; structuredC
 	return out;
 }
 
-export function sanitizeAuditValue(value: unknown, maxChars = 1200, sourceCodeContext = false): string {
+export function sanitizeAuditValue(value: unknown, maxChars = 1200, sourceCodeContext = false, traversalBudget?: TraversalBudget): string {
 	// The deep pass already scans every string value pointwise, so no second pass
 	// runs over the serialized form: there \n and \t are two characters, not
 	// whitespace, so a value scan would not stop at line breaks and could swallow
 	// the rest of an embedded script — hiding commands from the classifier.
 	let serialized: string;
 	try {
-		serialized = JSON.stringify(redactSecretsDeep(value, false, new Set<object>(), undefined, true, sourceCodeContext)) ?? String(value);
+		serialized = JSON.stringify(redactSecretsDeep(value, false, new Set<object>(), undefined, true, sourceCodeContext, false, false, 0, traversalBudget)) ?? String(value);
 	} catch {
 		serialized = String(value);
 	}
@@ -4624,7 +4717,8 @@ export const TOOL_INPUT_BUDGET = 32000;
 // user-controlled angle brackets are neutralized before the marker is added.
 export function buildClassifierUserMessage(input: BuildClassifierMessageInput): { text: string; truncated: boolean; redactedExecutableInput: boolean } {
 	const sourceCodeContext = sourceCodeToolInput(input.toolName, input.toolInput);
-	const serializedInput = sanitizeAuditValue(input.toolInput, Number.MAX_SAFE_INTEGER, sourceCodeContext);
+	const inputTraversalBudget = freshTraversalBudget();
+	const serializedInput = sanitizeAuditValue(input.toolInput, Number.MAX_SAFE_INTEGER, sourceCodeContext, inputTraversalBudget);
 	const escapedInput = escapeDelimiters(serializedInput);
 	const truncatedInput = truncateMiddle(escapedInput, TOOL_INPUT_BUDGET);
 	const redactedExecutableInput = serializedInput !== serializedInputValue(input.toolInput);
@@ -4647,5 +4741,5 @@ ${truncatedInput.text}
 </TOOL_INPUT>
 
 Score the risk and user authorization of the exact proposed tool call above.`;
-	return { text, truncated: truncatedInput.truncated, redactedExecutableInput };
+	return { text, truncated: truncatedInput.truncated || inputTraversalBudget.exhausted, redactedExecutableInput };
 }
