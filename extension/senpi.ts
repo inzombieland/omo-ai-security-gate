@@ -6,8 +6,10 @@ import { textFromContent, type UserEvidenceEntry } from "./core.ts";
 import { gateDisabled, registerGate } from "./gate.ts";
 
 // RPC and extension channels do not say WHO sent input. The input event knows,
-// but sees pre-expansion text; input_disposition plus message_start correlate the
-// same input lifecycle with the exact user message object that entered the turn.
+// but sees pre-expansion text; input_disposition plus the following message_start
+// correlate the same input lifecycle with the exact user message object that entered
+// the turn. A message delivered before `started` is never adopted retroactively:
+// text equality cannot distinguish it from a same-text message with no lifecycle.
 // Once the session manager has persisted that object, trust moves to its entry id:
 // branch entries may be materialized copies, and text equality proves nothing.
 // Capped so a long-lived process cannot grow memory without bound.
@@ -16,10 +18,8 @@ type TrustedRpcInputs = { pendingMessages: object[]; entryIds: Set<string> };
 type PendingRpcInput = {
 	source: string;
 	attribution: unknown;
-	queued: boolean;
 	text: string;
-	preQueuedMessages: object[];
-	preQueuedOverflow: boolean;
+	preQueuedMessageSeen: boolean;
 };
 const trustedRpcInputsBySession = new Map<string, TrustedRpcInputs>();
 const pendingInputsBySession = new Map<string, Map<string, PendingRpcInput>>();
@@ -120,7 +120,7 @@ export default function (pi: ExtensionAPI) {
 		if (typeof event.inputId === "string") {
 			const pending = pendingInputsBySession.get(key) ?? new Map<string, PendingRpcInput>();
 			if (!pending.has(event.inputId) && pending.size < RPC_USER_INPUTS_CAP) {
-				pending.set(event.inputId, { source: event.source, attribution: event.attribution, queued: false, text: typeof event.text === "string" ? event.text : "", preQueuedMessages: [], preQueuedOverflow: false });
+				pending.set(event.inputId, { source: event.source, attribution: event.attribution, text: typeof event.text === "string" ? event.text : "", preQueuedMessageSeen: false });
 				pendingInputsBySession.set(key, pending);
 			}
 			return undefined;
@@ -140,21 +140,15 @@ export default function (pi: ExtensionAPI) {
 			return undefined;
 		}
 		const record = pending.get(event.inputId)!;
-		if (event.disposition === "queued") {
-			record.queued = true;
-			return undefined;
-		}
+		if (event.disposition === "queued") return undefined;
 		if (event.disposition !== "started") return undefined;
 		const previous = startedInputIdBySession.get(key);
 		if (previous && previous !== event.inputId) dropStartedInput(key, previous);
-		if (record.preQueuedMessages.length > 0 || record.preQueuedOverflow) {
-			// A user message_start already arrived for this input before its queued lifecycle
-			// finished: the message was delivered into a turn, so nothing follows `started`.
-			// Correlate the captured message now; several candidates prove nothing and are dropped.
+		if (record.preQueuedMessageSeen) {
+			// Delivery before `started` cannot be distinguished from a same-text message
+			// with no input lifecycle. Drop the input instead of letting either that
+			// message or a later same-text message inherit its trust.
 			pending.delete(event.inputId);
-			if (record.preQueuedMessages.length === 1 && !record.preQueuedOverflow) {
-				attributeInputMessage(ctx, record.preQueuedMessages[0], record);
-			}
 			return undefined;
 		}
 		// senpi emits `started` for a queued input immediately before the message_start that
@@ -176,11 +170,8 @@ export default function (pi: ExtensionAPI) {
 		const inputId = startedInputIdBySession.get(key);
 		const record = dropStartedInput(key, inputId);
 		if (!inputId) {
-			const candidates = [...(pendingInputsBySession.get(key)?.values() ?? [])].filter((pending) => inputTextMatchesMessage(pending, event.message));
-			if (candidates.length === 1 && event.message && typeof event.message === "object") {
-				const pending = candidates[0];
-				if (pending.preQueuedMessages.length < RPC_USER_INPUTS_CAP) pending.preQueuedMessages.push(event.message as object);
-				else pending.preQueuedOverflow = true;
+			for (const pending of pendingInputsBySession.get(key)?.values() ?? []) {
+				if (inputTextMatchesMessage(pending, event.message)) pending.preQueuedMessageSeen = true;
 			}
 			return undefined;
 		}

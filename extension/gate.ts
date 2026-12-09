@@ -188,22 +188,10 @@ export function registerGate(pi: GateAPI, options: GateOptions): void {
 				: [];
 	}
 
-	function sessionHistoryVersion(sessionManager: any): string | undefined {
-		if (!sessionManager) return undefined;
-		const parts: string[] = [];
-		try {
-			if (typeof sessionManager.getLeafId === "function") parts.push(`leaf:${sessionManager.getLeafId() ?? ""}`);
-			if (typeof sessionManager.getEntryCount === "function") parts.push(`count:${sessionManager.getEntryCount()}`);
-		} catch {
-			return undefined;
-		}
-		return parts.length ? parts.join("|") : undefined;
-	}
-
-	async function evidenceChangedSince(ctx: any, evidence: { userIntent: string; agentContext: string }, version: string | undefined): Promise<boolean> {
-		// Without a version api the branch must be re-read every time: skipping the
-		// comparison entirely would disable stale-evidence detection on such hosts.
-		if (version && sessionHistoryVersion(ctx.sessionManager) === version) return false;
+	async function evidenceChangedSince(ctx: any, evidence: { userIntent: string; agentContext: string }): Promise<boolean> {
+		// Attribution state can change without any branch-version change (a late RPC
+		// input_disposition is the common case), so equality of leaf ids is not evidence
+		// stability. Always re-read and compare the evidence the classifier actually used.
 		try {
 			const current = extractConversationEvidence(await readBranchEntries(ctx), INTENT_EVIDENCE_BUDGET, options.matcherFor(ctx));
 			return current.userIntent !== evidence.userIntent || current.agentContext !== evidence.agentContext;
@@ -217,15 +205,11 @@ export function registerGate(pi: GateAPI, options: GateOptions): void {
 		const models = resolveModels(ctx);
 		if (!models.length) throw new Error("no classifier model with configured auth");
 
-		// Capture the version before the asynchronous branch read: a change during that
-		// await must compare as stale instead of being adopted as the baseline.
-		const evidenceVersion = sessionHistoryVersion(ctx.sessionManager);
 		const entries = await readBranchEntries(ctx);
 		const evidence = extractConversationEvidence(entries, INTENT_EVIDENCE_BUDGET, options.matcherFor(ctx));
-		// The LLM roundtrip can take tens of seconds. This best-effort version only
-		// decides whether the branch is worth re-reading; the comparison below is on
-		// the evidence the classifier actually uses, so sibling tool results do not
-		// poison every parallel preflight as stale user context.
+		// The LLM roundtrip can take tens of seconds. After it finishes the branch
+		// is read again and compared on the evidence the classifier actually used,
+		// so sibling tool results do not poison every parallel preflight as stale user context.
 		const built = buildClassifierUserMessage({
 			userIntent: evidence.userIntent,
 			agentContext: evidence.agentContext,
@@ -267,7 +251,7 @@ export function registerGate(pi: GateAPI, options: GateOptions): void {
 					.map((block: any) => block.text)
 					.join("");
 				if (!text.trim()) throw new Error("classifier returned empty content");
-				const staleEvidence = await evidenceChangedSince(ctx, evidence, evidenceVersion);
+				const staleEvidence = await evidenceChangedSince(ctx, evidence);
 				return {
 					verdict: parseClassifierOutput(text),
 					model: `${model.provider}/${model.id}`,
@@ -295,12 +279,16 @@ export function registerGate(pi: GateAPI, options: GateOptions): void {
 		const serialized = serializedInputValue(input);
 		if (!input || typeof input !== "object") return serialized;
 		const record = input as Record<string, unknown>;
-		const path = typeof record.path === "string" ? record.path : typeof record.file_path === "string" ? record.file_path : undefined;
+		const path = typeof record.path === "string" ? record.path : typeof record.file_path === "string" ? record.file_path : typeof record.filePath === "string" ? record.filePath : undefined;
+		const extraInput = (renderedKeys: ReadonlySet<string>): string => {
+			const extra = Object.fromEntries(Object.entries(record).filter(([key]) => !renderedKeys.has(key)));
+			return Object.keys(extra).length ? `\n--- additional input ---\n${serializedInputValue(extra)}` : "";
+		};
 		if (toolName === "write" && typeof record.content === "string") {
-			return `${path ? `path: ${path}\n\n` : ""}${record.content}`;
+			return `${path ? `path: ${path}\n\n` : ""}${record.content}${extraInput(new Set(["path", "file_path", "filePath", "content"]))}`;
 		}
 		if (toolName === "edit" && typeof record.old_string === "string" && typeof record.new_string === "string") {
-			return `${path ? `path: ${path}\n` : ""}--- old_string ---\n${record.old_string}\n--- new_string ---\n${record.new_string}`;
+			return `${path ? `path: ${path}\n` : ""}--- old_string ---\n${record.old_string}\n--- new_string ---\n${record.new_string}${extraInput(new Set(["path", "file_path", "filePath", "old_string", "new_string"]))}`;
 		}
 		return serialized;
 	}
@@ -330,7 +318,12 @@ export function registerGate(pi: GateAPI, options: GateOptions): void {
 		};
 
 		const notifyDeny = (reason: string) => {
-			if (ctx.hasUI) ctx.ui?.notify?.(`AI gate: blocked ${event.toolName} — ${reason}`, "warning");
+			if (!ctx.hasUI) return;
+			try {
+				ctx.ui?.notify?.(`AI gate: blocked ${event.toolName} — ${reason}`, "warning");
+			} catch {
+				// Host UI failures must not turn a completed deny into a rejected handler.
+			}
 		};
 
 		let staticViolation: StaticRuleViolation | null = null;
@@ -502,10 +495,20 @@ export function registerGate(pi: GateAPI, options: GateOptions): void {
 		// Executable and file-writing previews must be exact: classifier and human truncation
 		// windows differ, so either middle-cut copy can hide the operation being approved.
 		const preview = exactPreview ? serializedPreview : truncateMiddle(serializedPreview, 4000).text;
-		const choice = await ctx.ui.select(
-			`AI security gate — confirmation required\n\n${verdict.reason}\n\nTool: ${event.toolName}\n${preview}\n\nAllow?`,
-			["Deny", "Allow once"],
-		);
+		let choice: unknown;
+		try {
+			choice = await ctx.ui.select(
+				`AI security gate — confirmation required\n\n${verdict.reason}\n\nTool: ${event.toolName}\n${preview}\n\nAllow?`,
+				["Deny", "Allow once"],
+			);
+		} catch {
+			audit({ ...auditBase, decision: "deny", source: "ui-error", reason: "Confirmation prompt failed." });
+			return { block: true, reason: `${verdict.reason} Blocked: confirmation prompt failed.` };
+		}
+		if (ctx.signal?.aborted) {
+			audit({ ...auditBase, decision: "deny", source: "abort", reason: "Aborted by the user." });
+			return { block: true, reason: "Aborted by the user." };
+		}
 		if (choice !== "Allow once") {
 			audit({ ...auditBase, decision: "deny", source: "user", reason: "Denied by the user at the confirmation prompt." });
 			return { block: true, reason: "Denied by the user" };

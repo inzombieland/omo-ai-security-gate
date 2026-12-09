@@ -409,6 +409,11 @@ function globCanMatchSensitiveFiles(pattern: string, authPath?: string): boolean
 	const finalComponent = globFinalComponent(pattern);
 	// Malformed structure or a directory-shaped trailing slash: assume the worst.
 	if (finalComponent === null || finalComponent === "") return true;
+	// Sensitive suffix families are open-ended (.env.production, id_rsa_backup):
+	// fixed samples cannot represent them, so a wildcarded component carrying one
+	// of their literal anchors is classified conservatively.
+	const literalComponent = finalComponent.replace(/\\(.)/g, "$1").toLowerCase();
+	if (GLOB_META_CHARS.test(finalComponent) && [".env", "id_", "production", "secret", "credential"].some((fragment) => literalComponent.includes(fragment))) return true;
 	const component = globToRegexSource(finalComponent, false);
 	const flat = globToRegexSource(pattern, true);
 	// Quantified extglob groups (`*(...)`, `+(...)`, `?(...)`) are not bounded by
@@ -704,6 +709,9 @@ function pythonShellExecutionSnippets(code: string, depth = 0, cache = new Map<n
 }
 
 function pythonShellExecutionTexts(code: string): string[] {
+	// The mask allocates per input character before extraction can charge the byte
+	// budget, so oversized Python is rejected up front as incomplete analysis.
+	if (code.length > ANALYSIS_BUDGET_CAPS.derivedBytes) return ["x".repeat(ANALYSIS_BUDGET_CAPS.derivedBytes + 1)];
 	// Nested literals can multiply the input a few times even after deduplication.
 	// Charge the aggregate to the same derived-byte ceiling instead of giving every
 	// extracted snippet a fresh budget; the probe makes the overflow visible as
@@ -722,6 +730,9 @@ function pythonShellExecutionTexts(code: string): string[] {
 	return capped;
 }
 
+const EXECUTABLE_BATCH_TEXT_CAP = 32;
+const EXECUTABLE_BATCH_BYTE_CAP = 512 * 1024;
+
 function executableTexts(input: unknown, toolName: string): string[] {
 	if (!input || typeof input !== "object") return [];
 	const record = input as Record<string, unknown>;
@@ -729,11 +740,24 @@ function executableTexts(input: unknown, toolName: string): string[] {
 		const language = typeof record.language === "string" ? record.language.toLowerCase() : "";
 		if (typeof record.code !== "string") return [];
 		if (["shell", "sh", "bash", "zsh"].includes(language)) return [record.code];
+		if (language === "powershell" || language === "pwsh") return [record.code];
 		if (language === "py" || language.startsWith("python")) return pythonShellExecutionTexts(record.code);
 		return [];
 	}
 	if (toolName === "ctx_batch") {
-		return Array.isArray(record.commands) ? record.commands.filter((value): value is string => typeof value === "string") : [];
+		const commands = Array.isArray(record.commands) ? record.commands.filter((value): value is string => typeof value === "string") : [];
+		// Per-text budgets reset, so the batch itself needs one ceiling; the sentinel
+		// makes truncation visible as analysis-limit after scanning the retained prefix.
+		if (commands.length <= EXECUTABLE_BATCH_TEXT_CAP && commands.reduce((total, command) => total + command.length, 0) <= EXECUTABLE_BATCH_BYTE_CAP) return commands;
+		const retained: string[] = [];
+		let bytes = 0;
+		for (const command of commands) {
+			if (retained.length >= EXECUTABLE_BATCH_TEXT_CAP || (retained.length > 0 && bytes + command.length > EXECUTABLE_BATCH_BYTE_CAP)) break;
+			retained.push(command);
+			bytes += command.length;
+		}
+		retained.push("x".repeat(ANALYSIS_BUDGET_CAPS.derivedBytes + 1));
+		return retained;
 	}
 	return [["command", "code", "script", "input"]
 		.map((key) => record[key])
@@ -1692,7 +1716,7 @@ function samePath(left: string, right: string): boolean {
 
 function dangerousRmPath(path: string): boolean {
 	const homePath = resolve(homedir());
-	const systemPaths = ["/", "/*", "/users", "/users/*", "/home", "/home/*", "/etc", "/etc/*", "/usr", "/usr/*", "/private/etc", "/private/etc/*", "/var", "/var/*", "/library", "/library/*", "/applications", "/applications/*", "/bin", "/bin/*", "/sbin", "/sbin/*", "/lib", "/lib/*", "/lib64", "/lib64/*", "/boot", "/boot/*", "/opt", "/opt/*", "/system", "/system/*", "/private/var", "/private/var/*"];
+	const systemPaths = ["/", "/*", "/users", "/users/*", "/home", "/home/*", "/etc", "/etc/*", "/usr", "/usr/*", "/private/etc", "/private/etc/*", "/var", "/var/*", "/library", "/library/*", "/applications", "/applications/*", "/bin", "/bin/*", "/sbin", "/sbin/*", "/lib", "/lib/*", "/lib64", "/lib64/*", "/boot", "/boot/*", "/opt", "/opt/*", "/system", "/system/*", "/dev", "/dev/*", "/root", "/root/*", "/proc", "/proc/*", "/sys", "/sys/*", "/private/var", "/private/var/*"];
 	return systemPaths.some((systemPath) => samePath(path, systemPath))
 		|| samePath(path, homePath)
 		|| samePath(path, `${homePath}/*`)
@@ -2124,9 +2148,10 @@ function commandReadsCredentials(info: ReturnType<typeof shellCommandInfo>, comm
 	return CREDENTIAL_READ_TOOLS.has(info.name) && credentialArgs(info.name, info.args).some((word) => credentialTarget(word, cwd));
 }
 
-function pipedCredentialInput(commands: ShellCommand[], infos: ReturnType<typeof shellCommandInfo>[], index: number, cwd?: string, taintedVariables: ReadonlySet<string> = new Set(), taintedPaths: ReadonlySet<string> = new Set()): boolean {
+function pipedCredentialInput(commands: ShellCommand[], infos: ReturnType<typeof shellCommandInfo>[], index: number, cwd?: string, taintedVariables: ReadonlySet<string> = new Set(), taintedPaths: ReadonlySet<string> = new Set(), compoundOutputPiped: readonly boolean[] = []): boolean {
 	if (commands[index].separatorBefore !== "pipe") return false;
-	for (let sourceIndex = index - 1; sourceIndex >= 0 && commands[sourceIndex + 1].separatorBefore === "pipe"; sourceIndex -= 1) {
+	for (let sourceIndex = index - 1; sourceIndex >= 0; sourceIndex -= 1) {
+		if (commands[sourceIndex + 1].separatorBefore !== "pipe" && !compoundOutputPiped[sourceIndex]) break;
 		const sourceInfo = infos[sourceIndex];
 		const sourceCommand = commands[sourceIndex];
 		if (commandReadsCredentials(sourceInfo, sourceCommand, cwd)) return true;
@@ -2895,6 +2920,51 @@ function analyzeShellTextUncached(text: string, depth: number, cwd?: string, sup
 		return false;
 	};
 
+	// Pipe placement around shell compounds is grammatical, not adjacency-based:
+	// `} | sink` exposes every stdout producer inside the group, while `source | if`
+	// exposes the piped stdin to commands inside the compound. shortcut: the same
+	// single-level keyword approximation as network-pipe-execute; upgrade to real
+	// compound parsing if nested control-flow evasions show up in the wild.
+	const compoundClosers = new Set(["}", "fi", "done", "esac"]);
+	const compoundOpeners = new Set(["{", "if", "while", "until", "for", "select", "case"]);
+	const compoundCloserFor = new Map([["{", "}"], ["if", "fi"], ["while", "done"], ["until", "done"], ["for", "done"], ["select", "done"], ["case", "esac"]]);
+	const controlNoise = (command: ShellCommand): boolean => command.words.length > 0 && command.words.every((word) => SHELL_CONTROL_WORDS.has(word));
+	const compoundOutputPiped = new Array<boolean>(commands.length).fill(false);
+	let outputInterior = 0;
+	for (let index = commands.length - 1; index >= 0; index -= 1) {
+		const command = commands[index];
+		if (outputInterior > 0) compoundOutputPiped[index] = true;
+		if (controlNoise(command) && command.words.some((word) => compoundClosers.has(word))) {
+			if (commands[index + 1]?.separatorBefore === "pipe") outputInterior += 1;
+		} else if (outputInterior > 0 && compoundOpeners.has(command.words[0])) {
+			outputInterior -= 1;
+		}
+	}
+	const compoundPipeEntries = new Array<number | null>(commands.length).fill(null);
+	const controlFrames: { closer: string; piped: boolean; entry: number }[] = [];
+	for (let index = 0; index < commands.length; index += 1) {
+		const first = commands[index].words[0];
+		if (compoundOpeners.has(first)) {
+			controlFrames.push({ closer: compoundCloserFor.get(first)!, piped: commands[index].separatorBefore === "pipe", entry: index });
+			continue;
+		}
+		const pipedFrame = controlFrames.find((frame) => frame.piped);
+		if (pipedFrame) compoundPipeEntries[index] = pipedFrame.entry;
+		if (compoundClosers.has(first) && controlFrames[controlFrames.length - 1]?.closer === first) controlFrames.pop();
+	}
+	const firstCommandIndexByScope = new Map<number, number>();
+	for (let index = 0; index < commands.length; index += 1) {
+		if (!firstCommandIndexByScope.has(commands[index].scopeId)) firstCommandIndexByScope.set(commands[index].scopeId, index);
+	}
+	const pipedScopeEntry = (command: ShellCommand): number | null => {
+		let scopeId = command.scopeId;
+		while (scopeId !== 0) {
+			if (pipedScopes.has(scopeId)) return firstCommandIndexByScope.get(scopeId) ?? null;
+			scopeId = parentScopes.get(scopeId) ?? 0;
+		}
+		return null;
+	};
+
 	if (infos.some((info) => info.name === "curl" || info.name === "wget")) {
 		const executesPipedInput = infos.map((info) => interpreterExecutesPipedInput(info, 0, scan));
 		const downstreamPipedExecution = new Array<boolean>(commands.length + 1).fill(false);
@@ -2903,8 +2973,8 @@ function analyzeShellTextUncached(text: string, depth: number, cwd?: string, sup
 		// Scanned backward: a piped closer opens an interior region that stays piped until its
 		// opener keyword. shortcut: openers match only at word[0] and single-level nesting,
 		// upgrade to real compound parsing if exotic nested evasions show up in the wild.
-		const closers = new Set(["}", "fi", "done", "esac"]);
-		const openers = new Set(["{", "if", "while", "until", "for", "select", "case"]);
+		const closers = compoundClosers;
+		const openers = compoundOpeners;
 		const interiorForced = new Array<boolean>(commands.length).fill(false);
 		let interior = 0;
 		for (let index = commands.length - 1; index >= 0; index -= 1) {
@@ -3065,7 +3135,7 @@ function analyzeShellTextUncached(text: string, depth: number, cwd?: string, sup
 			}
 		}
 		if (info.name === "find") {
-			const scopedDeletion = info.args.includes("-maxdepth") || info.args.includes("-name") || info.args.includes("-iname");
+			const scopedDeletion = info.args.some((arg, argIndex) => (arg === "-name" || arg === "-iname") && info.args[argIndex + 1] !== undefined && !/^[?*]*\*[?*]*$/.test(info.args[argIndex + 1]));
 			if (info.args.includes("-delete") && !scopedDeletion && info.args.some((arg) => dangerousRmTarget(arg, dirState.cwd))) {
 				return violation("shell.destructive-delete");
 			}
@@ -3099,7 +3169,7 @@ function analyzeShellTextUncached(text: string, depth: number, cwd?: string, sup
 		if (!escalateOff && info.name === "tee" && info.args.some((arg) => !arg.startsWith("-") && securityGateWriteTarget(arg, dirState.cwd))) {
 			return violation("gate.config-write");
 		}
-		if (!escalateOff && (info.name === "cp" || info.name === "mv")) {
+		if (!escalateOff && (info.name === "cp" || info.name === "mv" || info.name === "ln" || info.name === "rsync")) {
 			const operands = credentialArgs(info.name, info.args).filter((arg) => !arg.startsWith("-"));
 			const destination = operands[operands.length - 1];
 			if (destination && securityGateWriteTarget(destination, dirState.cwd)) return violation("gate.config-write");
@@ -3116,17 +3186,23 @@ function analyzeShellTextUncached(text: string, depth: number, cwd?: string, sup
 		if (!escalateOff && CREDENTIAL_READ_TOOLS.has(info.name) && credentialArgs(info.name, info.args).some((word) => credentialTarget(word, dirState.cwd))) {
 			return violation("shell.credential-read");
 		}
-		const pipedCredential = pipedCredentialInput(commands, infos, index, dirState.cwd, taintedVariables, taintedPaths);
+		const inheritedPipeEntry = compoundPipeEntries[index] ?? pipedScopeEntry(command);
+		const pipedCredential = pipedCredentialInput(commands, infos, index, dirState.cwd, taintedVariables, taintedPaths, compoundOutputPiped)
+			|| (inheritedPipeEntry !== null && pipedCredentialInput(commands, infos, inheritedPipeEntry, dirState.cwd, taintedVariables, taintedPaths, compoundOutputPiped));
 		if (command.words[0] === "while" && command.words.includes("read") && pipedCredential) pipedCredentialLoop = true;
 		const credentialInput = commandReadsCredentials(info, command, dirState.cwd) || pipedCredential;
 		if (pipedCredentialLoop && networkSendTool(info)) {
 			return violation("shell.credential-exfiltration");
 		}
 		if (command.words[0] === "done") pipedCredentialLoop = false;
-		if (credentialInput && command.redirectionTargets.some((target) => target.operator.startsWith(">") && target.value.startsWith("/dev/tcp/"))) {
+		const usesTaintedVariable = [...info.args, ...command.hereStrings].some((word) => wordUsesTaintedVariable(word, taintedVariables));
+		if ((credentialInput || usesTaintedVariable) && command.redirectionTargets.some((target) => target.operator.startsWith(">") && target.value.startsWith("/dev/tcp/"))) {
 			return violation("shell.credential-exfiltration");
 		}
-		if (info.name === "tee" && credentialInput && info.args.some((arg) => substitutionIndexes(arg, "procsub").some((index) => networkSendIn(scan.nested[index] ?? "")))) {
+		if (info.name === "tee" && credentialInput && (
+			info.args.some((arg) => arg.startsWith("/dev/tcp/"))
+			|| info.args.some((arg) => substitutionIndexes(arg, "procsub").some((index) => networkSendIn(scan.nested[index] ?? "")))
+		)) {
 			return violation("shell.credential-exfiltration");
 		}
 		if (networkSendTool(info) && (
@@ -3134,14 +3210,17 @@ function analyzeShellTextUncached(text: string, depth: number, cwd?: string, sup
 			|| inputTargets.some((word) => credentialTarget(word, dirState.cwd) || networkArgUsesTaintedPath(word, taintedPaths, dirState.cwd))
 			|| pipedCredential
 			|| credentialCommandSubstitution([...info.args, ...command.hereStrings], scan, depth, dirState.cwd)
-			|| [...info.args, ...command.hereStrings].some((word) => wordUsesTaintedVariable(word, taintedVariables))
+			|| usesTaintedVariable
 		)) {
 			return violation("shell.credential-exfiltration");
 		}
 		if (info.name === "mkfs" || info.name.startsWith("mkfs.") || info.name === "fdisk" || (info.name === "diskutil" && destructiveDiskutil(info.args)) || (info.name === "dd" && info.args.some(dangerousDdOutput))) {
 			return violation("shell.disk-damage");
 		}
-		if (!command.callParensAfter && ["shutdown", "reboot", "halt", "poweroff"].includes(info.name)) {
+		if (!command.callParensAfter && (
+			["shutdown", "reboot", "halt", "poweroff"].includes(info.name)
+			|| (info.name === "systemctl" && ["reboot", "halt", "poweroff", "shutdown"].includes(info.args[0] ?? ""))
+		)) {
 			return violation("shell.power-control");
 		}
 		if (!escalateOff && info.name === "git") {
@@ -3249,39 +3328,45 @@ export function staticDeny(toolName: string, input: unknown, cwd?: string, gateP
 		for (const value of Object.values(input as Record<string, unknown>)) {
 			for (const text of stringValues(value)) {
 				for (const line of text.split("\n")) {
-					const header = /^\*\*\* (?:Add|Update|Delete) File:\s*(\S+)/.exec(line)
-						?? /^\*\*\* Move to:\s*(\S+)/.exec(line)
-						?? /^[+]{3}\s+(?:b\/)?(\S+)/.exec(line)
-						?? /^[-]{3}\s+(?:a\/)?(\S+)/.exec(line);
-					if (header && securityGateWriteTarget(header[1], cwd, gatePaths)) return violation("gate.config-write");
+					const header = /^\*\*\* (?:Add|Update|Delete) File:\s*(.+)$/.exec(line)
+						?? /^\*\*\* Move to:\s*(.+)$/.exec(line)
+						?? /^[+]{3}\s+(?:b\/)?(.+)$/.exec(line)
+						?? /^[-]{3}\s+(?:a\/)?(.+)$/.exec(line);
+					if (header && securityGateWriteTarget(header[1].trim(), cwd, gatePaths)) return violation("gate.config-write");
 				}
 			}
 		}
 	}
 	if (!EXECUTABLE_TOOLS.has(toolName)) return null;
 	const texts = executableTexts(input, toolName);
-	if (toolName === "powershell" && powerShellDownloadCradle(texts.join("\n"))) {
+	const ctxPowerShell = toolName === "ctx_execute" && input && typeof input === "object" && ["powershell", "pwsh"].includes(String((input as Record<string, unknown>).language ?? "").toLowerCase());
+	if ((toolName === "powershell" || ctxPowerShell) && powerShellDownloadCradle(texts.join("\n"))) {
 		return violation("shell.powershell-download-cradle");
 	}
 	let escalationViolation: StaticRuleViolation | null = null;
 	let incompleteViolation: StaticRuleViolation | null = null;
 	for (const text of texts) {
-		const result = analyzeShellText(text, 0, cwd, false, gatePaths);
-		if (!result) continue;
+		const inputOverBudget = text.length > ANALYSIS_BUDGET_CAPS.derivedBytes;
+		const scannedText = inputOverBudget ? text.slice(0, ANALYSIS_BUDGET_CAPS.derivedBytes) : text;
+		const result = analyzeShellText(scannedText, 0, cwd, false, gatePaths);
+		if (!result) {
+			if (inputOverBudget && !incompleteViolation) incompleteViolation = analysisLimitViolation("derivedBytes");
+			continue;
+		}
 		if (!result.escalation) return result;
 		// Escalations are confirmable, so they must not hide a later hard deny. The
 		// suppressed re-run looks only for hard violations; if it exhausts the budget,
 		// that is incompleteness evidence rather than a hard deny, so scanning continues
 		// and the limit still outranks ordinary escalations when no hard violation appears.
 		if (result.ruleId !== "shell.analysis-limit") {
-			const hardViolation = analyzeShellText(text, 0, cwd, true, gatePaths);
+			const hardViolation = analyzeShellText(scannedText, 0, cwd, true, gatePaths);
 			if (hardViolation && !hardViolation.escalation) return hardViolation;
 			if (hardViolation?.ruleId === "shell.analysis-limit" && !incompleteViolation) incompleteViolation = hardViolation;
 		}
 		// An incomplete analysis outranks any specific escalation: the specific one names a
 		// verified problem, while the budget abort means attack surface nobody verified at all.
-		if (result.ruleId === "shell.analysis-limit") {
-			if (!incompleteViolation) incompleteViolation = result;
+		if (inputOverBudget || result.ruleId === "shell.analysis-limit") {
+			if (!incompleteViolation) incompleteViolation = inputOverBudget ? analysisLimitViolation("derivedBytes") : result;
 		} else if (!escalationViolation) {
 			escalationViolation = result;
 		}
@@ -4604,7 +4689,7 @@ export function sanitizeAuditValue(value: unknown, maxChars = 1200, sourceCodeCo
 	try {
 		serialized = JSON.stringify(redactSecretsDeep(value, false, new Set<object>(), undefined, true, sourceCodeContext, false, false, 0, traversalBudget)) ?? String(value);
 	} catch {
-		serialized = String(value);
+		serialized = "[unserializable input]";
 	}
 	return truncateMiddle(serialized, maxChars).text;
 }
@@ -4687,7 +4772,7 @@ export function summarizeToolForClassifier(tool: unknown): string | undefined {
 			const entries = Object.entries(properties as Record<string, unknown>).slice(0, 12).map(([name, schema]) => {
 				const type = schema && typeof schema === "object" ? (schema as { type?: unknown }).type : undefined;
 				const rendered = typeof type === "string" ? type : Array.isArray(type) ? type.join("|") : "any";
-				return `${escapeDelimiters(name)} (${rendered})`;
+				return `${escapeDelimiters(name)} (${escapeDelimiters(rendered)})`;
 			});
 			if (entries.length) parts.push(`Parameters: ${entries.join(", ")}`);
 		}
