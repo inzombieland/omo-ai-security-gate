@@ -330,7 +330,7 @@ export function registerGate(pi: GateAPI, options: GateOptions): void {
 		};
 
 		const notifyDeny = (reason: string) => {
-			if (ctx.hasUI) ctx.ui?.notify?.(`AI gate: заблокирован ${event.toolName} — ${reason}`, "warning");
+			if (ctx.hasUI) ctx.ui?.notify?.(`AI gate: blocked ${event.toolName} — ${reason}`, "warning");
 		};
 
 		let staticViolation: StaticRuleViolation | null = null;
@@ -346,7 +346,7 @@ export function registerGate(pi: GateAPI, options: GateOptions): void {
 				if (await writeAudit(rec)) return;
 				if (ctx.hasUI && !auditUnavailableNotified) {
 					auditUnavailableNotified = true;
-					ctx.ui?.notify?.("AI gate: audit log недоступен — решения не записываются", "warning");
+					ctx.ui?.notify?.("AI gate: audit log unavailable — decisions are not being recorded", "warning");
 				}
 			}).catch(() => {});
 		};
@@ -403,33 +403,33 @@ export function registerGate(pi: GateAPI, options: GateOptions): void {
 				verdict = {
 					...verdict,
 					decision: "ask",
-					reason: `${staticViolation?.reason ?? ""} ${hint}Требуется подтверждение пользователя.`,
+					reason: `${staticViolation?.reason ?? ""} ${hint}User confirmation is required.`,
 				};
 			} else if (verdict.decision === "allow" && result.redactedInput && verdict.risk !== "low") {
 				verdict = {
 					...verdict,
 					decision: "ask",
 					reason: isExecutableTool(event.toolName)
-						? "В команде есть значение, похожее на секрет; оно было скрыто от классификатора. Требуется подтверждение человека."
-						: "Во входных данных есть значение, похожее на секрет; оно было скрыто от классификатора. Требуется подтверждение человека.",
+						? "The command contains a secret-like value that was hidden from the classifier. Human confirmation is required."
+						: "The input contains a secret-like value that was hidden from the classifier. Human confirmation is required.",
 				};
 			} else if (verdict.decision === "allow" && result.toolInputTruncated) {
 				verdict = {
 					...verdict,
 					decision: "ask",
-					reason: "Ввод слишком большой или слишком вложенный — классификатор проверил его не полностью. Требуется подтверждение человека.",
+					reason: "The input is too large or too deeply nested, so the classifier could not inspect it completely. Human confirmation is required.",
 				};
 			} else if (verdict.decision === "allow" && result.intentOmitted && verdict.risk !== "low") {
 				verdict = {
 					...verdict,
 					decision: "ask",
-					reason: "Часть реплик пользователя не поместились в контекст классификатора — он мог не увидеть поздний запрет. Требуется подтверждение человека.",
+					reason: "Some user messages did not fit in the classifier context, so it may not have seen a later prohibition. Human confirmation is required.",
 				};
 			} else if (verdict.decision === "allow" && result.staleEvidence) {
 				verdict = {
 					...verdict,
 					decision: "ask",
-					reason: "Пока классификатор проверял действие, история сессии изменилась — он мог не увидеть новое ограничение. Требуется подтверждение человека.",
+					reason: "The session history changed while the classifier was checking the action, so it may not have seen a new restriction. Human confirmation is required.",
 				};
 			}
 		} catch (error) {
@@ -440,7 +440,7 @@ export function registerGate(pi: GateAPI, options: GateOptions): void {
 				risk: "high",
 				authorization: "unknown",
 				decision: "ask",
-				reason: "Классификатор безопасности недоступен или вернул некорректный ответ. Действие требует подтверждения человека.",
+				reason: "The security classifier is unavailable or returned an invalid response. The action requires human confirmation.",
 			};
 		}
 		const classifyDurationMs = Math.round(performance.now() - classifyStarted);
@@ -449,13 +449,13 @@ export function registerGate(pi: GateAPI, options: GateOptions): void {
 			verdict = {
 				...verdict,
 				decision: "ask",
-				reason: "Статическая проверка команды завершилась ошибкой. Действие требует подтверждения человека.",
+				reason: "The static command check failed. The action requires human confirmation.",
 			};
 		}
 
 		if (ctx.signal?.aborted) {
-			audit({ ...auditBase, decision: "deny", source: "abort", reason: "Прервано пользователем." });
-			return { block: true, reason: "Прервано пользователем." };
+			audit({ ...auditBase, decision: "deny", source: "abort", reason: "Aborted by the user." });
+			return { block: true, reason: "Aborted by the user." };
 		}
 
 		audit({
@@ -488,13 +488,13 @@ export function registerGate(pi: GateAPI, options: GateOptions): void {
 		}
 
 		if (!ctx.hasUI) {
-			audit({ ...auditBase, decision: "deny", source: "headless", reason: "Подтверждение невозможно: нет UI." });
-			return { block: true, reason: `${verdict.reason} Блокировано: нет UI для подтверждения.` };
+			audit({ ...auditBase, decision: "deny", source: "headless", reason: "Confirmation is impossible: no UI." });
+			return { block: true, reason: `${verdict.reason} Blocked: no UI available for confirmation.` };
 		}
 
 		if (typeof ctx.ui?.select !== "function") {
-			audit({ ...auditBase, decision: "deny", source: "headless", reason: "Подтверждение невозможно: нет UI select." });
-			return { block: true, reason: `${verdict.reason} Блокировано: нет UI для подтверждения.` };
+			audit({ ...auditBase, decision: "deny", source: "headless", reason: "Confirmation is impossible: no UI select." });
+			return { block: true, reason: `${verdict.reason} Blocked: no UI available for confirmation.` };
 		}
 
 		const serializedPreview = confirmationInputPreview(event.toolName, event.input);
@@ -503,12 +503,12 @@ export function registerGate(pi: GateAPI, options: GateOptions): void {
 		// windows differ, so either middle-cut copy can hide the operation being approved.
 		const preview = exactPreview ? serializedPreview : truncateMiddle(serializedPreview, 4000).text;
 		const choice = await ctx.ui.select(
-			`AI security gate — требуется подтверждение\n\n${verdict.reason}\n\nИнструмент: ${event.toolName}\n${preview}\n\nРазрешить?`,
-			["Запретить", "Разрешить один раз"],
+			`AI security gate — confirmation required\n\n${verdict.reason}\n\nTool: ${event.toolName}\n${preview}\n\nAllow?`,
+			["Deny", "Allow once"],
 		);
-		if (choice !== "Разрешить один раз") {
-			audit({ ...auditBase, decision: "deny", source: "user", reason: "Отклонено пользователем на подтверждении ask." });
-			return { block: true, reason: "Отклонено пользователем" };
+		if (choice !== "Allow once") {
+			audit({ ...auditBase, decision: "deny", source: "user", reason: "Denied by the user at the confirmation prompt." });
+			return { block: true, reason: "Denied by the user" };
 		}
 		audit({ ...auditBase, decision: "allow", source: "user-override", reason: verdict.reason });
 		return undefined;
@@ -544,7 +544,7 @@ export function registerGate(pi: GateAPI, options: GateOptions): void {
 			source: "output-redaction",
 			decision: redactionError ? "withhold" : "redact",
 			...(redactionError ? { redactionError } : {}),
-			reason: "В выводе инструмента обнаружены и вырезаны значения, похожие на секреты.",
+			reason: "Secret-like values were detected and removed from the tool output.",
 		});
 		return redacted;
 	});
