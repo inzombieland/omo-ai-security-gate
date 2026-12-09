@@ -188,7 +188,7 @@ Example in `~/.pi/agent/settings.json` (strict JSON, no comments):
 
 ```json
 {
-  "securityGateModels": ["cliproxyapi/deepseek-flash", "cliproxyapi/kimi-k3.1-pro"]
+  "securityGateModels": ["aiprovider/deepseek-flash", "aiprovider/kimi-k3.1-pro"]
 }
 ```
 

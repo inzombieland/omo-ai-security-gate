@@ -56,15 +56,15 @@ describe("loadOmoSecurityGateModelRefs", () => {
 				"agents": {
 					"omo-ai-security-gate": {
 						"models": [
-							"cliproxyapi/codex-auto-review",
-							"cliproxyapi/kimi-k3.1-pro",
+							"aiprovider/codex-auto-review",
+							"aiprovider/kimi-k3.1-pro",
 						],
 					},
 				},
 			},
 		}`);
 
-		expect(refs(project, home)).toEqual(["cliproxyapi/codex-auto-review", "cliproxyapi/kimi-k3.1-pro"]);
+		expect(refs(project, home)).toEqual(["aiprovider/codex-auto-review", "aiprovider/kimi-k3.1-pro"]);
 	});
 
 	test("nearest project config replaces the user and parent chains instead of concatenating them", () => {
