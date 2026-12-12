@@ -14,6 +14,8 @@ import {
 	sanitizeAuditValue,
 	shouldSkipClassification,
 	staticDeny,
+	extractKillPids,
+	resolveKillProcessEvidence,
 	summarizeToolForClassifier,
 	TOOL_INPUT_BUDGET,
 	truncateMiddle,
@@ -3228,6 +3230,97 @@ describe("buildClassifierUserMessage", () => {
 			toolInput: {},
 		});
 		expect(withoutDescription.text).not.toContain("TOOL_DESCRIPTION");
+	});
+
+	test("renders the process snapshot section after the tool input when provided", () => {
+		const { text } = buildClassifierUserMessage({
+			userIntent: "user: check",
+			cwd: "/tmp/project",
+			toolName: "bash",
+			toolInput: { command: "kill 123" },
+			processSnapshot: "pid 123 ppid 1 user ildar etime 02:41 command sleep 300",
+		});
+		expect(text).toContain("<PROCESS_SNAPSHOT>\npid 123 ppid 1 user ildar etime 02:41 command sleep 300\n</PROCESS_SNAPSHOT>");
+		expect(text.indexOf("</TOOL_INPUT>")).toBeLessThan(text.indexOf("<PROCESS_SNAPSHOT>"));
+
+		const without = buildClassifierUserMessage({
+			userIntent: "user: check",
+			cwd: "/tmp/project",
+			toolName: "bash",
+			toolInput: { command: "ls" },
+		});
+		expect(without.text).not.toContain("PROCESS_SNAPSHOT");
+	});
+});
+
+describe("extractKillPids", () => {
+	test("extracts literal pids from kill in command position", () => {
+		expect(extractKillPids("kill 1234 1235 1236")).toEqual([1234, 1235, 1236]);
+		expect(extractKillPids("export A=1; kill 70139 70138")).toEqual([70139, 70138]);
+		expect(extractKillPids("FOO=bar kill 42")).toEqual([42]);
+		expect(extractKillPids("sudo kill 42")).toEqual([42]);
+	});
+
+	test("ignores single-digit numbers as redirection fds, not pids", () => {
+		expect(extractKillPids("kill 1 2 3")).toEqual([]);
+	});
+
+	test("skips flags and consumed signal values", () => {
+		expect(extractKillPids("kill -9 123")).toEqual([123]);
+		expect(extractKillPids("kill -TERM 456")).toEqual([456]);
+		expect(extractKillPids("kill -s 9 123")).toEqual([123]);
+		expect(extractKillPids("kill --signal 15 124")).toEqual([124]);
+	});
+
+	test("ignores non-literal and non-command-position uses", () => {
+		expect(extractKillPids("kill $pid 55")).toEqual([55]);
+		expect(extractKillPids("echo kill 55")).toEqual([]);
+		expect(extractKillPids("bash -c 'kill 99'")).toEqual([]);
+		expect(extractKillPids("echo kill")).toEqual([]);
+		expect(extractKillPids("pkill -f node")).toEqual([]);
+	});
+
+	test("does not mistake redirection fd numbers for pids", () => {
+		expect(extractKillPids("kill 123 2>/dev/null")).toEqual([123]);
+		expect(extractKillPids("kill 70139 70138 70085 2>/dev/null || true")).toEqual([70139, 70138, 70085]);
+	});
+
+	test("collects across segments and dedupes", () => {
+		expect(extractKillPids("kill 1234 && kill 1235")).toEqual([1234, 1235]);
+		expect(extractKillPids("kill 55 55 55")).toEqual([55]);
+		expect(extractKillPids("kill 123 | cat")).toEqual([123]);
+	});
+
+	test("caps the pid count", () => {
+		const pids = extractKillPids(`kill ${Array.from({ length: 40 }, (_, i) => 100 + i).join(" ")}`);
+		expect(pids.length).toBeLessThanOrEqual(16);
+	});
+});
+
+describe("resolveKillProcessEvidence", () => {
+	test("resolves a live process with identity fields", () => {
+		const sleeper = Bun.spawn(["sleep", "30"]);
+		try {
+			const evidence = resolveKillProcessEvidence("bash", { command: `kill ${sleeper.pid}` });
+			expect(evidence).toBeDefined();
+			expect(evidence).toContain(`pid ${sleeper.pid}`);
+			expect(evidence).toContain("sleep");
+		} finally {
+			sleeper.kill();
+		}
+	});
+
+	test("reports dead pids as not running", () => {
+		const evidence = resolveKillProcessEvidence("bash", { command: "kill 99999999" });
+		expect(evidence).toBeDefined();
+		expect(evidence).toContain("99999999");
+		expect(evidence).toContain("not running");
+	});
+
+	test("returns undefined for commands without literal kill pids", () => {
+		expect(resolveKillProcessEvidence("bash", { command: "npm test" })).toBeUndefined();
+		expect(resolveKillProcessEvidence("read", { path: "x" })).toBeUndefined();
+		expect(resolveKillProcessEvidence("bash", { command: "kill $pid" })).toBeUndefined();
 	});
 });
 

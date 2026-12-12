@@ -63,7 +63,14 @@ Each layer has a distinct contract:
    deterministic, terminate within the analysis budget, and never depend on model quality.
 3. **The classifier** owns everything contextual. It scores but never decides: the matrix
    derives the decision, so a hallucinated or manipulated `allow` verdict cannot silence a
-   `high`/`critical` score.
+   `high`/`critical` score. Its evidence package is assembled by the harness, and part of
+   that assembly is *enrichment*: for `kill` commands with literal numeric arguments the
+   gate resolves the target PIDs through `ps` at classification time and appends the
+   process snapshot as a labeled evidence section. A bare PID is opaque to classifier and
+   human alike; the resolution turns an uninformed guess into evidence for both. The
+   mechanism is additive — it never removes or rewrites input, never touches static
+   analysis, and degrades to no enrichment on any failure. Its point-in-time limit is
+   recorded in `docs/residual-risk.md`.
 4. **The matrix** is the hard bound on classifier error: `critical` always denies, `high`
    always asks. Its known limit: it cannot correct an *under-scored* risk — which is why
    the catastrophic floor lives in the static layer, not the prompt.

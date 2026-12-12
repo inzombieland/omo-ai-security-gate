@@ -32,7 +32,7 @@ function loadExtension(piExtras: Record<string, unknown> = {}) {
 	};
 }
 
-function ctxWithClassifier(output: string, options: { hasUI?: boolean; allowAsk?: boolean; notifications?: string[]; prompts?: string[]; classifierError?: string } = {}) {
+function ctxWithClassifier(output: string, options: { hasUI?: boolean; allowAsk?: boolean; notifications?: string[]; prompts?: string[]; classifierError?: string; capturedMessages?: string[] } = {}) {
 	return {
 		cwd: "/tmp/project",
 		hasUI: options.hasUI ?? false,
@@ -45,7 +45,10 @@ function ctxWithClassifier(output: string, options: { hasUI?: boolean; allowAsk?
 		modelRegistry: {
 			find: () => ({ provider: "test", id: "classifier" }),
 			hasConfiguredAuth: () => true,
-			complete: async () => {
+			complete: async (_model: unknown, request: { messages?: { content?: string }[] }) => {
+				if (options.capturedMessages) {
+					for (const message of request.messages ?? []) options.capturedMessages.push(message.content ?? "");
+				}
 				if (options.classifierError) throw new Error(options.classifierError);
 				return {
 					stopReason: "stop",
@@ -123,6 +126,48 @@ describe("ai security gate extension", () => {
 		) as { block?: boolean; reason?: string };
 		expect(result.block).toBe(true);
 		expect(result.reason).toContain("secret");
+	});
+
+	test("kill commands reach the classifier with a process snapshot section", async () => {
+		const sleeper = Bun.spawn(["sleep", "30"]);
+		try {
+			const captured: string[] = [];
+			const { toolCall } = loadExtension();
+			const result = await toolCall(
+				{ toolName: "bash", input: { command: `kill ${sleeper.pid}` } },
+				ctxWithClassifier('{"risk":"low","authorization":"unknown","reason":""}', { capturedMessages: captured }),
+			);
+			expect(result).toBeUndefined();
+			expect(captured.length).toBeGreaterThan(0);
+			expect(captured[0]).toContain("<PROCESS_SNAPSHOT>");
+			expect(captured[0]).toContain(`pid ${sleeper.pid}`);
+			expect(captured[0]).toContain("sleep");
+		} finally {
+			sleeper.kill();
+		}
+	});
+
+	test("non-kill commands carry no process snapshot section", async () => {
+		const captured: string[] = [];
+		const { toolCall } = loadExtension();
+		const result = await toolCall(
+			{ toolName: "bash", input: { command: "npm test" } },
+			ctxWithClassifier('{"risk":"low","authorization":"unknown","reason":""}', { capturedMessages: captured }),
+		);
+		expect(result).toBeUndefined();
+		expect(captured.length).toBeGreaterThan(0);
+		expect(captured[0]).not.toContain("PROCESS_SNAPSHOT");
+	});
+
+	test("kill of a dead pid is reported as not running in the snapshot", async () => {
+		const captured: string[] = [];
+		const { toolCall } = loadExtension();
+		const result = await toolCall(
+			{ toolName: "bash", input: { command: "kill 99999999" } },
+			ctxWithClassifier('{"risk":"low","authorization":"unknown","reason":""}', { capturedMessages: captured }),
+		);
+		expect(result).toBeUndefined();
+		expect(captured[0]).toContain("pid 99999999 not running");
 	});
 
 	test("write to omo config escalates a classifier allow to confirmation", async () => {

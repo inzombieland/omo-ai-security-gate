@@ -5,6 +5,7 @@ import { appendFile, chmod, mkdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import {
 	INTENT_EVIDENCE_BUDGET,
+	resolveKillProcessEvidence,
 	SECURITY_CLASSIFIER_SYSTEM_PROMPT,
 	buildClassifierUserMessage,
 	extractConversationEvidence,
@@ -207,7 +208,7 @@ export function registerGate(pi: GateAPI, options: GateOptions): void {
 	}
 
 	// ctx is `any` because the host extension context is loosely typed, same as in resolveModels.
-	async function classify(event: { toolName: string; input: unknown }, ctx: any, toolDescription?: string): Promise<{ verdict: ClassifierVerdict; model: string; toolInputTruncated: boolean; redactedInput: boolean; intentOmitted: boolean; omittedUserMessages: number; truncatedUserMessages: number; staleEvidence: boolean; attempts: number; usage?: Record<string, number> }> {
+	async function classify(event: { toolName: string; input: unknown }, ctx: any, toolDescription?: string): Promise<{ verdict: ClassifierVerdict; model: string; toolInputTruncated: boolean; redactedInput: boolean; intentOmitted: boolean; omittedUserMessages: number; truncatedUserMessages: number; staleEvidence: boolean; enrichedProcessSnapshot: boolean; attempts: number; usage?: Record<string, number> }> {
 		const models = resolveModels(ctx);
 		if (!models.length) throw new Error("no classifier model with configured auth");
 
@@ -216,6 +217,7 @@ export function registerGate(pi: GateAPI, options: GateOptions): void {
 		// The LLM roundtrip can take tens of seconds. After it finishes the branch
 		// is read again and compared on the evidence the classifier actually used,
 		// so sibling tool results do not poison every parallel preflight as stale user context.
+		const processSnapshot = resolveKillProcessEvidence(event.toolName, event.input);
 		const built = buildClassifierUserMessage({
 			userIntent: evidence.userIntent,
 			agentContext: evidence.agentContext,
@@ -223,6 +225,7 @@ export function registerGate(pi: GateAPI, options: GateOptions): void {
 			toolName: event.toolName,
 			toolInput: event.input,
 			toolDescription,
+			processSnapshot,
 		});
 		const userMessage = built.text;
 
@@ -263,6 +266,7 @@ export function registerGate(pi: GateAPI, options: GateOptions): void {
 					model: `${model.provider}/${model.id}`,
 					toolInputTruncated: built.truncated,
 					redactedInput: built.redactedExecutableInput,
+					enrichedProcessSnapshot: Boolean(processSnapshot),
 					intentOmitted: evidence.omittedUserMessages > 0 || evidence.truncatedUserMessages > 0,
 					omittedUserMessages: evidence.omittedUserMessages,
 					truncatedUserMessages: evidence.truncatedUserMessages,
@@ -373,6 +377,7 @@ export function registerGate(pi: GateAPI, options: GateOptions): void {
 		let modelAttempts: number | undefined;
 		let usage: Record<string, number> | undefined;
 		const evidenceFlags = { toolInputTruncated: false, redactedInput: false, intentOmitted: false, omittedUserMessages: 0, truncatedUserMessages: 0, staleEvidence: false };
+		let enrichedProcessSnapshot = false;
 		const classifyStarted = performance.now();
 		try {
 			const result = await classify(event, ctx, lookupToolDescription(event.toolName));
@@ -387,6 +392,7 @@ export function registerGate(pi: GateAPI, options: GateOptions): void {
 			evidenceFlags.omittedUserMessages = result.omittedUserMessages;
 			evidenceFlags.truncatedUserMessages = result.truncatedUserMessages;
 			evidenceFlags.staleEvidence = result.staleEvidence;
+			enrichedProcessSnapshot = result.enrichedProcessSnapshot;
 			// Incomplete evidence never auto-allows: what the classifier could not see,
 			// it could not score. Truncated inputs hide contiguous structure — whole
 			// operations can sit in the missing middle — so every allow escalates.
@@ -475,6 +481,7 @@ export function registerGate(pi: GateAPI, options: GateOptions): void {
 				? { intentOmitted: true, omittedUserMessages: evidenceFlags.omittedUserMessages, truncatedUserMessages: evidenceFlags.truncatedUserMessages }
 				: {}),
 			...(evidenceFlags.staleEvidence ? { staleEvidence: true } : {}),
+			...(enrichedProcessSnapshot ? { processSnapshot: true } : {}),
 			...(source === "llm"
 				? { risk: verdict.risk, authorization: verdict.authorization }
 				: { classifierError }),

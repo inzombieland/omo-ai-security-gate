@@ -286,9 +286,31 @@ verification to a human who cannot reconstruct what was hidden either (productio
 2026-12-06: compress of a gate-code review escalated on redacted TypeScript type names,
 with no recoverable danger the human could assess).
 
+### RR-15: Process Snapshot Is a Point-in-Time View
+
+Kill-command enrichment resolves numeric PID arguments through `ps` at classification
+time and feeds the snapshot to the classifier as evidence. Between the snapshot and the
+tool's actual execution the process table can change: the target may exit and its PID be
+reused by an unrelated process (PID-reuse TOCTOU), so the classifier's informed low-risk
+score can attach to a different victim than the one it evaluated. The window is narrow —
+classification happens immediately before execution, and PID reuse requires the original
+process to die and the kernel to reissue the exact PID within seconds — but it is real.
+
+Accepted because the alternative is uniformly worse. Without enrichment the classifier
+scores a bare PID with zero information — the production incident motivating this feature
+(2026-12-12) shows the result: a routine stale-process cleanup scored `medium` purely
+because the target was opaque, and the human in the confirmation dialog had no more
+information than the classifier did. A slightly stale truth remains far more accurate than
+a permanent blind spot, for both the classifier and the human. The snapshot also never
+weakens the catastrophic floor: enrichment is additive evidence in the classifier input
+and does not touch static analysis. Cross-user and system-process kills remain exactly as
+visible in the snapshot as they are dangerous in reality — the same mechanism that clears
+noise on benign kills raises accuracy on hostile ones.
+
 ## Adjudication Log
 
 | Date | Family | Decision |
 |---|---|---|
 | 2026-12-06 | RR-1 through RR-13 | Initial registry, verified against live probes of `staticDeny` and the documented attribution design. |
 | 2026-12-06 | RR-14 | Accepted: proportional redaction escalation replaces unconditional, evidenced by production friction on security-code review sessions; backstops are static analysis on unredacted input, marker-informed scoring, and low-risk structures being low-impact by construction. |
+| 2026-12-12 | RR-15 | Accepted: live process evidence replaces a permanent blind spot on kill targets; the narrow TOCTOU window is dominated by the accuracy gain, and negative control (`kill 1`) confirms enrichment raises caution on dangerous targets rather than suppressing it. |
