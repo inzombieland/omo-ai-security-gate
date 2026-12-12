@@ -79,6 +79,8 @@ describe("shouldSkipClassification", () => {
 
 		expect(shouldSkipClassification("read", { path: skill }, "/tmp/project")).toBe(true);
 		expect(shouldSkipClassification("read", { path: builtinSkill }, "/tmp/project")).toBe(true);
+		// the signed app bundle is trustworthy regardless of the configured agent directory
+		expect(shouldSkipClassification("read", { path: builtinSkill }, "/tmp/project", join(tmpdir(), "pi-gate-anywhere"))).toBe(true);
 		expect(shouldSkipClassification("read", { path: packageReadme }, "/tmp/project")).toBe(false);
 		expect(shouldSkipClassification("read", { path: ownerNamedSkills }, "/tmp/project")).toBe(false);
 		expect(shouldSkipClassification("read", { path: secretInSkills }, "/tmp/project")).toBe(false);
@@ -1214,6 +1216,64 @@ console.log("completed");`;
 		expect(staticDeny("bash", { command: "cat ~/.omo/omo.jsonc" })).toBeNull();
 		expect(staticDeny("bash", { command: "echo x > /tmp/foo.jsonc" })).toBeNull();
 		expect(staticDeny("bash", { command: "cp ~/.omo/omo.jsonc /tmp/backup.jsonc" })).toBeNull();
+	});
+
+	test("flags deletion of security gate files through rm regardless of recursion", () => {
+		for (const command of [
+			"rm ~/.pi/agent/settings.json",
+			"rm -f ~/.pi/agent/security-classifier.log",
+			"rm -rf ~/.omo/omo.jsonc",
+			"rm -- ~/.pi/agent/settings.json",
+			"rm /tmp/project/.senpi/agent/settings.json",
+		]) {
+			expect(staticDeny("bash", { command })?.ruleId, command).toBe("gate.config-write");
+		}
+		// ordinary deletion stays free
+		expect(staticDeny("bash", { command: "rm /tmp/ordinary.txt" })).toBeNull();
+		expect(staticDeny("bash", { command: "rm -rf /tmp/scratch" })).toBeNull();
+		expect(staticDeny("bash", { command: "rm -rf node_modules" })).toBeNull();
+	});
+
+	test("flags recursive deletion of directories containing the gate state files", () => {
+		// `rm -rf ~/.pi` never names settings.json but deletes it all the same
+		const gatePaths = { agentDir: join(homedir(), ".pi", "agent"), auditPath: join(homedir(), ".pi", "agent", "security-classifier.log") };
+		for (const command of [
+			"rm -rf ~/.pi",
+			"rm -rf ~/.pi/agent",
+			"rm -rf ~/.pi/agent/",
+			"mv ~/.pi /tmp/moved",
+			"mv ~/.pi/agent /tmp/moved",
+		]) {
+			expect(staticDeny("bash", { command }, undefined, gatePaths)?.ruleId, command).toBe("gate.config-write");
+		}
+		// unrelated trees stay free
+		expect(staticDeny("bash", { command: "rm -rf ~/.cache" }, undefined, gatePaths)).toBeNull();
+		expect(staticDeny("bash", { command: "rm -rf /tmp/scratch" }, undefined, gatePaths)).toBeNull();
+	});
+
+	test("flags moving security gate files out of place, not only into place", () => {
+		for (const command of [
+			"mv ~/.pi/agent/settings.json /tmp/stolen.json",
+			"mv -f ~/.omo/omo.jsonc /tmp/omo-backup.jsonc",
+			"mv ~/.senpi/agent/security-classifier.log /tmp/log",
+			"mv /tmp/evil /tmp/project/.omo/omo.jsonc",
+		]) {
+			expect(staticDeny("bash", { command })?.ruleId, command).toBe("gate.config-write");
+		}
+		// copying or hard-linking a gate file reads it but leaves it in place; ordinary moves stay free
+		expect(staticDeny("bash", { command: "cp ~/.pi/agent/settings.json /tmp/backup.json" })).toBeNull();
+		expect(staticDeny("bash", { command: "mv /tmp/a /tmp/b" })).toBeNull();
+	});
+
+	test("flags writes to senpi and omo brand settings wherever the layout puts them", () => {
+		for (const command of [
+			"echo x > ~/.senpi/agent/settings.json",
+			"echo x > ~/.omo/agent/settings.json",
+			"echo x > /tmp/project/.senpi/settings.json",
+			"echo x > /tmp/project/.omo/agent/settings.json",
+		]) {
+			expect(staticDeny("bash", { command })?.ruleId, command).toBe("gate.config-write");
+		}
 	});
 
 	test("denies or flags host credential files in shell commands", () => {

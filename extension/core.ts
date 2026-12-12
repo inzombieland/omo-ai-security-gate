@@ -154,7 +154,8 @@ function trustedSkillPath(path: string, agentDir?: string): boolean {
 	const gitRelative = relative(gitRoot, path).replace(/\\/g, "/");
 	const skillsIndex = gitRelative.split("/").indexOf("skills");
 	if (insideCwd(path, gitRoot) && skillsIndex >= 3) return true;
-	return !agentDir && /^\/Applications\/OmO\.app\/Contents\/Resources\/omo-runtime\/[^/]+\/plugin\/skills(?:\/|$)/.test(normalized);
+	// The signed app bundle's plugin skills are trustworthy regardless of which host reads them.
+	return /^\/Applications\/OmO\.app\/Contents\/Resources\/omo-runtime\/[^/]+\/plugin\/skills(?:\/|$)/.test(normalized);
 }
 
 function escapeRegExpText(text: string): string {
@@ -1734,7 +1735,7 @@ function dangerousRmTarget(target: string, cwd?: string): boolean {
 	return dangerousRmPath(targetPath);
 }
 
-function destructiveRecursiveRm(args: readonly string[], cwd?: string): boolean {
+function parseRmArgs(args: readonly string[]): { recursive: boolean; targets: string[] } {
 	let recursive = false;
 	let endOfOptions = false;
 	const targets: string[] = [];
@@ -1753,6 +1754,11 @@ function destructiveRecursiveRm(args: readonly string[], cwd?: string): boolean 
 		}
 		targets.push(arg);
 	}
+	return { recursive, targets };
+}
+
+function destructiveRecursiveRm(args: readonly string[], cwd?: string): boolean {
+	const { recursive, targets } = parseRmArgs(args);
 	return recursive && targets.some((target) => dangerousRmTarget(target, cwd));
 }
 
@@ -1980,9 +1986,28 @@ function securityGateWriteTarget(word: string, cwd?: string, gatePaths: Security
 	if (gatePaths?.auditPath && normalized === normalizedConfiguredGatePath(gatePaths.auditPath)) return true;
 	if (gatePaths?.agentDir && normalized === normalizedConfiguredGatePath(join(gatePaths.agentDir, "settings.json"))) return true;
 	if (/(?:^|\/)\.omo\/omo\.jsonc?$/.test(normalized)) return true;
-	if (/(?:^|\/)\.pi\/(?:agent\/)?settings\.json$/.test(normalized)) return true;
+	if (/(?:^|\/)\.(?:pi|senpi|omo)\/(?:agent\/)?settings\.json$/.test(normalized)) return true;
 	if (extensionModuleDir && (normalized === extensionModuleDir || normalized.startsWith(`${extensionModuleDir}/`))) return true;
 	return false;
+}
+
+// rm/mv of an ancestor directory deletes or displaces every state file inside it, which
+// exact-path matching misses: `rm -rf ~/.pi` never names settings.json. Containment is
+// limited to the concrete state files — including the extension module dir would escalate
+// routine operations like `rm -rf node_modules` in project-local installs.
+function gateStateAncestorTarget(word: string, cwd?: string, gatePaths: SecurityGatePaths | undefined = activeSecurityGatePaths): boolean {
+	if (!word) return false;
+	if (word.startsWith("file://")) word = word.slice("file://".length);
+	if (word.startsWith("@")) word = word.slice(1);
+	let expanded = expandRmTarget(word).replace(/\\/g, "/").replace(/\/{2,}/g, "/");
+	if (cwd && !expanded.startsWith("/")) expanded = resolve(cwd, expanded).replace(/\\/g, "/");
+	const normalized = expanded.toLowerCase().replace(/\/+$/, "");
+	if (!normalized) return false;
+	const stateFiles = [
+		gatePaths?.auditPath,
+		gatePaths?.agentDir ? join(gatePaths.agentDir, "settings.json") : undefined,
+	];
+	return stateFiles.some((path) => typeof path === "string" && normalizedConfiguredGatePath(path).startsWith(`${normalized}/`));
 }
 
 // Keys and credential files under testdata/fixtures directories are repository test data,
@@ -3163,6 +3188,9 @@ function analyzeShellTextUncached(text: string, depth: number, cwd?: string, sup
 		if (info.name === "rm" && destructiveRecursiveRm(info.args, dirState.cwd)) {
 			return violation("shell.destructive-delete");
 		}
+		if (!escalateOff && info.name === "rm" && parseRmArgs(info.args).targets.some((target) => securityGateWriteTarget(target, dirState.cwd) || gateStateAncestorTarget(target, dirState.cwd))) {
+			return violation("gate.config-write");
+		}
 		if (!escalateOff && command.redirectionTargets.some((target) => target.operator.startsWith(">") && securityGateWriteTarget(target.value, dirState.cwd))) {
 			return violation("gate.config-write");
 		}
@@ -3171,8 +3199,9 @@ function analyzeShellTextUncached(text: string, depth: number, cwd?: string, sup
 		}
 		if (!escalateOff && (info.name === "cp" || info.name === "mv" || info.name === "ln" || info.name === "rsync")) {
 			const operands = credentialArgs(info.name, info.args).filter((arg) => !arg.startsWith("-"));
-			const destination = operands[operands.length - 1];
-			if (destination && securityGateWriteTarget(destination, dirState.cwd)) return violation("gate.config-write");
+			// mv unlinks every source after copying, so each of its operands is a write.
+			const writeTargets = info.name === "mv" ? operands : operands.slice(-1);
+			if (writeTargets.some((target) => securityGateWriteTarget(target, dirState.cwd) || gateStateAncestorTarget(target, dirState.cwd))) return violation("gate.config-write");
 		}
 		if (!escalateOff && info.name === "sed" && info.args.some((arg) => arg.startsWith("-i") || arg.startsWith("--in-place") || (arg.startsWith("-") && !arg.startsWith("--") && arg.includes("i")))) {
 			if (credentialArgs(info.name, info.args).some((arg) => securityGateWriteTarget(arg, dirState.cwd))) {

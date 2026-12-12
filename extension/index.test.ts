@@ -24,6 +24,7 @@ function loadExtension(piExtras: Record<string, unknown> = {}) {
 	return {
 		toolCall: handlers.tool_call as (event: unknown, ctx: unknown) => Promise<unknown>,
 		toolResult: handlers.tool_result as (event: unknown, ctx: unknown) => Promise<unknown>,
+		toolExecutionUpdate: handlers.tool_execution_update as ((event: unknown, ctx: unknown) => unknown) | undefined,
 		input: handlers.input as ((event: unknown, ctx: unknown) => unknown) | undefined,
 		inputDisposition: handlers.input_disposition as ((event: unknown, ctx: unknown) => unknown) | undefined,
 		messageStart: handlers.message_start as ((event: unknown, ctx: unknown) => unknown) | undefined,
@@ -1275,6 +1276,27 @@ describe("ai security gate extension", () => {
 		expect(result?.block).toBe(true);
 	});
 
+	test("passes the run abort signal to the confirmation dialog so abort dismisses it", async () => {
+		const { toolCall } = loadExtension();
+		const controller = new AbortController();
+		const ctx = ctxWithClassifier('{"risk":"high","authorization":"unknown","reason":"needs review"}', { hasUI: true }) as any;
+		ctx.signal = controller.signal;
+		let dialogOptions: { signal?: AbortSignal } | undefined;
+		ctx.ui.select = async (_prompt: string, _options: string[], opts?: { signal?: AbortSignal }) => {
+			dialogOptions = opts;
+			// the host dismisses the dialog when the signal fires, resolving undefined
+			return await new Promise<string | undefined>((resolve) => {
+				controller.signal.addEventListener("abort", () => resolve(undefined));
+			});
+		};
+		const pending = toolCall({ toolName: "bash", input: { command: "git push origin feature" } }, ctx) as Promise<{ block?: boolean }>;
+		expect(await eventually(() => dialogOptions !== undefined)).toBe(true);
+		expect(dialogOptions?.signal).toBe(controller.signal);
+		controller.abort();
+		const result = await pending;
+		expect(result?.block).toBe(true);
+	});
+
 	test("a throwing notification callback cannot escape a static deny", async () => {
 		const { toolCall } = loadExtension();
 		const ctx = ctxWithClassifier("not json", { hasUI: true }) as any;
@@ -1306,6 +1328,40 @@ describe("ai security gate extension", () => {
 		};
 		const result = toolResult(event, {}) as { content?: { text?: string }[] };
 		expect(result.content?.[0]?.text).toContain("withheld");
+	});
+
+	test("redacts secrets from streaming partial results in place before the host renders them", () => {
+		const { toolExecutionUpdate } = loadExtension();
+		expect(toolExecutionUpdate).toBeDefined();
+		const partial = {
+			content: [{ type: "text", text: "compiling...\ntoken=abc123\ndone" }],
+			details: { lines: 3 },
+		};
+		toolExecutionUpdate!({ toolCallId: "t1", toolName: "bash", args: { command: "make" }, partialResult: partial }, {});
+		const text = (partial.content[0] as { text: string }).text;
+		expect(text).not.toContain("abc123");
+		expect(text).toContain("compiling");
+		expect(text).toContain("done");
+		// untouched keys survive the in-place overlay
+		expect(partial.details).toEqual({ lines: 3 });
+
+		// output without secret shapes is left alone
+		const clean = { content: [{ type: "text", text: "plain output" }] };
+		toolExecutionUpdate!({ toolCallId: "t2", toolName: "bash", args: {}, partialResult: clean }, {});
+		expect(clean.content[0].text).toBe("plain output");
+	});
+
+	test("passes the session agent directory to read-only skip checks", async () => {
+		const { toolCall } = loadExtension();
+		const ctx = ctxWithClassifier('{"risk":"critical","authorization":"unknown","reason":"Reading credentials."}') as any;
+		// a project-local custom state dir is not a well-known credential location: only the
+		// session agentDir keeps its auth reads from skipping straight past the classifier
+		ctx.agentDir = "/tmp/project/.agentstate";
+		const result = await toolCall(
+			{ toolName: "read", input: { path: "/tmp/project/.agentstate/auth.json" } },
+			ctx,
+		) as { block?: boolean } | undefined;
+		expect(result?.block).toBe(true);
 	});
 
 	test("shows the exact executable input when redaction forces confirmation", async () => {

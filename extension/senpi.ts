@@ -198,7 +198,10 @@ export default function (pi: ExtensionAPI) {
 
 	registerGate(pi, {
 		envPrefix: "OMO",
-		agentDir: join(homedir(), ".omo", "agent"),
+		// Only a fallback: senpi's handler context carries the authoritative per-session
+		// agentDir, which registerGate prefers. The env vars are the host's own override
+		// knobs; the hardcoded default cannot cover brand- or project-local state dirs.
+		agentDir: process.env.OMO_CODING_AGENT_DIR ?? process.env.SENPI_CODING_AGENT_DIR ?? join(homedir(), ".omo", "agent"),
 		matcherFor: userEntryMatcherFor,
 	});
 }

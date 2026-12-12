@@ -46,8 +46,14 @@ export function registerGate(pi: GateAPI, options: GateOptions): void {
 
 	const DEFAULT_MODEL_REFS = "aiprovider/codex-auto-review,aiprovider/gpt-6.1-terra";
 
-	function auditPath(): string {
-		return process.env[`${options.envPrefix}_SECURITY_CLASSIFIER_LOG`] ?? join(options.agentDir, "security-classifier.log");
+	// senpi resolves the agent state directory per session and exposes it on the handler
+	// context; pi does not, so its adapter passes the load-time getAgentDir() as the fallback.
+	function agentDirFor(ctx: any): string {
+		return typeof ctx?.agentDir === "string" && ctx.agentDir ? ctx.agentDir : options.agentDir;
+	}
+
+	function auditPath(agentDir: string): string {
+		return process.env[`${options.envPrefix}_SECURITY_CLASSIFIER_LOG`] ?? join(agentDir, "security-classifier.log");
 	}
 
 	// Shown at most once per process: the warning repeats on every tool call otherwise.
@@ -55,13 +61,13 @@ export function registerGate(pi: GateAPI, options: GateOptions): void {
 
 	// The audit log contains commands and imperfectly redacted secrets, so it must
 	// not be group/world-readable; the chmod also repairs pre-existing loose files.
-	async function writeAudit(record: Record<string, unknown>): Promise<boolean> {
+	async function writeAudit(record: Record<string, unknown>, agentDir: string): Promise<boolean> {
 		const sanitizedRecord = Object.fromEntries(Object.entries(record).map(([key, value]) => [
 			key,
 			typeof value === "string" ? sanitizeAuditText(value, Number.MAX_SAFE_INTEGER) : value,
 		]));
 		const line = `${JSON.stringify(sanitizedRecord)}\n`;
-		const path = auditPath();
+		const path = auditPath(agentDir);
 		try {
 			await mkdir(dirname(path), { recursive: true });
 			try {
@@ -307,7 +313,8 @@ export function registerGate(pi: GateAPI, options: GateOptions): void {
 	};
 
 	pi.on("tool_call", async (event, ctx) => {
-		if (shouldSkipClassification(event.toolName, event.input, ctx.cwd ?? "", options.envPrefix === "PI" ? options.agentDir : undefined)) return undefined;
+		const agentDir = agentDirFor(ctx);
+		if (shouldSkipClassification(event.toolName, event.input, ctx.cwd ?? "", agentDir)) return undefined;
 
 		const auditBase = {
 			ts: new Date().toISOString(),
@@ -329,14 +336,14 @@ export function registerGate(pi: GateAPI, options: GateOptions): void {
 		let staticViolation: StaticRuleViolation | null = null;
 		let staticError: string | undefined;
 		try {
-			staticViolation = staticDeny(event.toolName, event.input, ctx.cwd, { agentDir: options.agentDir, auditPath: auditPath() });
+			staticViolation = staticDeny(event.toolName, event.input, ctx.cwd, { agentDir, auditPath: auditPath(agentDir) });
 		} catch (error) {
 			staticError = error instanceof Error ? error.message : String(error);
 		}
 		let auditChain: Promise<void> = Promise.resolve();
 		const audit = (rec: Record<string, unknown>) => {
 			auditChain = auditChain.then(async () => {
-				if (await writeAudit(rec)) return;
+				if (await writeAudit(rec, agentDir)) return;
 				if (ctx.hasUI && !auditUnavailableNotified) {
 					auditUnavailableNotified = true;
 					ctx.ui?.notify?.("AI gate: audit log unavailable — decisions are not being recorded", "warning");
@@ -500,6 +507,9 @@ export function registerGate(pi: GateAPI, options: GateOptions): void {
 			choice = await ctx.ui.select(
 				`AI security gate — confirmation required\n\n${verdict.reason}\n\nTool: ${event.toolName}\n${preview}\n\nAllow?`,
 				["Deny", "Allow once"],
+				// Without the run's signal an aborted operation keeps the dialog open and the
+				// pending tool_call waiting on a prompt nobody will answer.
+				{ signal: ctx.signal },
 			);
 		} catch {
 			audit({ ...auditBase, decision: "deny", source: "ui-error", reason: "Confirmation prompt failed." });
@@ -525,7 +535,7 @@ export function registerGate(pi: GateAPI, options: GateOptions): void {
 	// synchronously and the audit write is fire-and-forget. If redaction itself
 	// throws, the output is withheld instead — failing open would leak the secret.
 	// The event is loosely typed for the same host runtime reason as tool_call ctx.
-	(pi as any).on("tool_result", (event: any) => {
+	(pi as any).on("tool_result", (event: any, ctx: any) => {
 		let redacted: { content?: unknown; structuredContent?: unknown; details?: unknown } | undefined;
 		let redactionError: string | undefined;
 		try {
@@ -548,7 +558,32 @@ export function registerGate(pi: GateAPI, options: GateOptions): void {
 			decision: redactionError ? "withhold" : "redact",
 			...(redactionError ? { redactionError } : {}),
 			reason: "Secret-like values were detected and removed from the tool output.",
-		});
+		}, agentDirFor(ctx));
 		return redacted;
+	});
+
+	// Both hosts emit tool_execution_update to extensions BEFORE notifying the UI listeners
+	// that render partialResult, and the two lanes share the same object — so mutating it
+	// here (the handler return type is void) keeps secret-shaped streaming output off the
+	// screen, where scrubbing only the final tool_result would already be too late.
+	// No audit per update: a long stream would spam the log, and the final tool_result
+	// redaction of the same secret is already recorded.
+	(pi as any).on("tool_execution_update", (event: any) => {
+		const partial = event?.partialResult;
+		if (!partial || typeof partial !== "object") return;
+		let redacted: { content?: unknown; structuredContent?: unknown; details?: unknown } | undefined;
+		try {
+			redacted = redactToolResultPayload({ ...partial, toolName: event.toolName, input: event.args });
+		} catch {
+			redacted = {
+				content: [{ type: "text", text: "<security-gate: tool output withheld — redaction failed>" }],
+				structuredContent: {},
+				details: {},
+			};
+		}
+		if (!redacted) return;
+		// redactToolResultPayload returns an overlay of just the redacted keys, each a
+		// complete replacement value — assigning them over the original is the mutation.
+		Object.assign(partial, redacted);
 	});
 }
